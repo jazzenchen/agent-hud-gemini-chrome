@@ -46,11 +46,37 @@ function detectBrowserName() {
   return "Chrome";
 }
 
-function buildHelloMessage() {
+async function loadIconDataUrl() {
+  try {
+    const cached = await chrome.storage.session.get("iconDataUrl");
+    if (typeof cached.iconDataUrl === "string" && cached.iconDataUrl.startsWith("data:image/png;base64,")) {
+      return cached.iconDataUrl;
+    }
+    const res = await fetch(chrome.runtime.getURL("icons/icon-48.png"));
+    if (!res.ok) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const dataUrl = `data:image/png;base64,${btoa(binary)}`;
+    if (dataUrl.length <= 32768) {
+      await chrome.storage.session.set({ iconDataUrl: dataUrl });
+      return dataUrl;
+    }
+  } catch (err) {
+    console.warn("[agent-hud-gemini] loadIconDataUrl failed:", err);
+  }
+  return null;
+}
+
+async function buildHelloMessage() {
+  const icon = await loadIconDataUrl();
   return {
     type: "hello",
     agent_id: AGENT_ID,
     name: AGENT_NAME,
+    ...(icon ? { icon } : {}),
     version: PROTOCOL_VERSION,
     browser: detectBrowserName(),
     extension_id: chrome.runtime.id,
@@ -196,7 +222,7 @@ async function ensureNativeConnected(forceReconnect = false, hostName = UNIFIED_
     await updateBadge();
 
     if (hostName === UNIFIED_NATIVE_HOST) {
-      sendToNative(buildHelloMessage());
+      sendToNative(await buildHelloMessage());
     } else {
       sendToNative({ type: "ping", id: `init-${Date.now()}` });
     }
@@ -790,7 +816,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const before = await readState();
         const startedAt = Date.now();
         if (before.nativeHost === UNIFIED_NATIVE_HOST) {
-          sendToNative(buildHelloMessage());
+          sendToNative(await buildHelloMessage());
           for (let i = 0; i < 15; i++) {
             await delay(100);
             const state = await readState();

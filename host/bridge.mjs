@@ -17,9 +17,12 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_ID = "custom-gemini";
 const AGENT_NAME = "Gemini";
+const EXTENSION_ID = "ghdejplmhbcoealepahhhciofmoohpna";
 const PROTOCOL_VERSION = 1;
 const MAX_FRAME_BYTES = 1024 * 1024; // 1 MiB Chrome Native Messaging limit
 
@@ -29,11 +32,27 @@ const CTL_SOCK_PATH =
   path.join(HOME, ".agent-hud", "bridges", "gemini-ctl.sock");
 const HOOK_BIN_FALLBACK = path.join(HOME, ".agent-hud", "bin", "agent-hud");
 
+function loadIconDataUrl() {
+  try {
+    const iconPath = path.resolve(__dirname, "..", "extension", "icons", "icon-48.png");
+    const raw = fs.readFileSync(iconPath);
+    const dataUrl = `data:image/png;base64,${raw.toString("base64")}`;
+    return dataUrl.length <= 32768 ? dataUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+const ICON_DATA_URL = loadIconDataUrl();
+
 const HELLO_FRAME = {
   type: "hello",
   agent_id: AGENT_ID,
   name: AGENT_NAME,
+  ...(ICON_DATA_URL ? { icon: ICON_DATA_URL } : {}),
   version: PROTOCOL_VERSION,
+  browser: "Chrome",
+  extension_id: EXTENSION_ID,
   capabilities: {
     send: true,
     start: true,
