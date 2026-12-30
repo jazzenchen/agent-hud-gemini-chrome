@@ -476,6 +476,9 @@
     lastReportedUsageSig: null,
     lastUrl: location.href,
     rafPending: false,
+    evaluating: false,
+    activeWatchUntil: 0,
+    activeWatchTimer: null,
     reportedSidebarIds: new Set(),
     downloadedMediaUrls: new Set(),
   };
@@ -514,6 +517,16 @@
   }
 
   async function evaluatePage() {
+    if (state.evaluating) return;
+    state.evaluating = true;
+    try {
+      await evaluatePageInner();
+    } finally {
+      state.evaluating = false;
+    }
+  }
+
+  async function evaluatePageInner() {
     const prevUrl = state.lastUrl;
     const nowUrl = location.href;
     state.lastUrl = nowUrl;
@@ -576,13 +589,17 @@
     }
 
     const userTurns = queryAllFirstMatching(SELECTORS.userTurns);
-    const activeSessionId = state.sessionId;
+    const activeSessionId = state.sessionId || extractConversationId();
+    if (activeSessionId && !state.sessionId) {
+      state.sessionId = activeSessionId;
+    }
 
-    // Detect turn start: transition into streaming OR new user query appeared
+    // Detect turn start: transition into streaming
     if (streaming && !state.streaming) {
       state.streaming = true;
       state.lastWaitingLabel = null;
       state.lastUserTurnCount = userTurns.length;
+      startActiveTurnWatcher(30000);
       if (activeSessionId) {
         state.activeTurnId = nextTurnId();
         await emitEvent({
@@ -601,20 +618,33 @@
     // Detect turn completion: streaming transitioned from true -> false
     if (!streaming && state.streaming) {
       state.streaming = false;
-      if (activeSessionId) {
+      const completedSessionId = activeSessionId || extractConversationId();
+      if (completedSessionId) {
+        state.sessionId = completedSessionId;
         const turnId = state.activeTurnId || nextTurnId();
         state.activeTurnId = null;
-        const turns = queryAllFirstMatching(SELECTORS.modelTurns);
-        const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-        const replyText = lastTurn ? extractCleanModelText(lastTurn, 16000) : "";
-        const media = lastTurn ? await collectGeneratedMedia(lastTurn, true) : [];
+        let turns = queryAllFirstMatching(SELECTORS.modelTurns);
+        let lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+        let replyText = lastTurn ? extractCleanModelText(lastTurn, 16000) : "";
+        let media = lastTurn ? await collectGeneratedMedia(lastTurn, true) : [];
+        // Brief settle wait if Gemini is finalizing an image-generation element
+        if (lastTurn && media.length === 0 && (!replyText || replyText.length < 40)) {
+          await delay(400);
+          turns = queryAllFirstMatching(SELECTORS.modelTurns);
+          lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+          if (lastTurn) {
+            replyText = extractCleanModelText(lastTurn, 16000) || replyText;
+            media = await collectGeneratedMedia(lastTurn, true);
+          }
+        }
+        const finalMessage = replyText || (media.length > 0 ? "(Generated media)" : undefined);
         await emitEvent(
           {
             type: "session.turn.completed",
-            session_id: activeSessionId,
+            session_id: completedSessionId,
             turn_id: turnId,
             title,
-            message: replyText || undefined,
+            ...(finalMessage ? { message: finalMessage } : {}),
           },
           media.length > 0 ? { media } : {},
         );
@@ -639,13 +669,14 @@
       const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
       const replyText = lastTurn ? extractCleanModelText(lastTurn, 16000) : "";
       const media = lastTurn ? await collectGeneratedMedia(lastTurn, true) : [];
+      const finalMessage = replyText || (media.length > 0 ? "(Generated media)" : undefined);
       await emitEvent(
         {
           type: "session.turn.completed",
           session_id: activeSessionId,
           turn_id: turnId,
           title,
-          message: replyText || undefined,
+          ...(finalMessage ? { message: finalMessage } : {}),
         },
         media.length > 0 ? { media } : {},
       );
@@ -764,16 +795,20 @@
     const seen = new Set();
     const candidates = [];
 
-    // 1. Generated images (>= 128x128, excluding avatars/icons/Agent HUD bars)
+    // 1. Generated images (>= 128px, excluding avatars/icons/Agent HUD bars)
     for (const img of turnEl.querySelectorAll("img")) {
       if (img.closest('[data-agenthud-bar="1"], bard-avatar, .avatar, .user-avatar')) continue;
       const alt = (img.getAttribute("alt") || "").toLowerCase();
       if (/\b(?:avatar|profile|icon|logo)\b/.test(alt)) continue;
       const src = img.currentSrc || img.src || "";
       if (!src || src.startsWith("data:image/svg+xml")) continue;
-      const w = img.naturalWidth || img.width || 0;
-      const h = img.naturalHeight || img.height || 0;
-      if (w < 128 || (img.naturalHeight > 0 && h < 128)) continue;
+      const rect = img.getBoundingClientRect();
+      const w = img.naturalWidth || img.width || rect.width || 0;
+      const h = img.naturalHeight || img.height || rect.height || 0;
+      const isGeneratedContainer = Boolean(
+        img.closest("generated-image, single-image, .generated-image, .image-container"),
+      );
+      if (!isGeneratedContainer && (w < 128 || (h > 0 && h < 128))) continue;
       if (seen.has(src)) continue;
       seen.add(src);
       candidates.push({
@@ -1095,10 +1130,33 @@
   function scheduleEvaluation() {
     if (state.rafPending) return;
     state.rafPending = true;
-    requestAnimationFrame(() => {
+    const run = () => {
       state.rafPending = false;
       void evaluatePage();
-    });
+    };
+    // Chrome pauses requestAnimationFrame in background tabs; use setTimeout when hidden
+    if (document.hidden) {
+      setTimeout(run, 120);
+    } else {
+      requestAnimationFrame(run);
+    }
+  }
+
+  function startActiveTurnWatcher(durationMs = 25000) {
+    state.activeWatchUntil = Math.max(state.activeWatchUntil, Date.now() + durationMs);
+    if (state.activeWatchTimer) return;
+    const tick = async () => {
+      state.activeWatchTimer = null;
+      await evaluatePage();
+      if (state.streaming || Date.now() < state.activeWatchUntil) {
+        state.activeWatchTimer = setTimeout(() => {
+          void tick();
+        }, 500);
+      }
+    };
+    state.activeWatchTimer = setTimeout(() => {
+      void tick();
+    }, 500);
   }
 
   // --- Command Execution ---
@@ -1260,8 +1318,9 @@
       );
     }
 
-    // Always return immediately after submitting; replies & generated media
-    // are delivered asynchronously via `session.turn.completed` when Gemini finishes.
+    // Always return immediately after submitting; start 500ms setTimeout watcher
+    // so background tabs reliably detect streaming end, download images, and emit session.turn.completed.
+    startActiveTurnWatcher(25000);
     scheduleEvaluation();
     return {
       ok: true,
@@ -1380,10 +1439,10 @@
     attributeFilter: ["aria-busy", "aria-label", "class", "disabled"],
   });
 
-  // Lightweight fallback check for SPA transitions that don't mutate observed attrs
+  // Lightweight fallback check for SPA transitions & background tabs (never relies on rAF)
   setInterval(() => {
     if (location.href !== state.lastUrl || isStreamingNow() !== state.streaming) {
-      scheduleEvaluation();
+      void evaluatePage();
     }
   }, 1500);
 
