@@ -826,19 +826,13 @@ async function handleDownstreamCommand(cmd) {
           type: "cmd:send_message",
           text: cmd.text,
           title: cmd.title || null,
-          require_reply: Boolean(cmd.require_reply),
-          timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : null,
           attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
         });
         if (!res?.ok) {
           return reply(false, { error: res?.error || "Failed to send initial message" });
         }
-        const resolvedSid = res.session_id || `tab-${tab.id}`;
-        const files = await downloadMediaList(res.media, resolvedSid);
         return reply(true, {
-          session_id: resolvedSid,
-          ...(typeof res.reply === "string" ? { reply: res.reply } : {}),
-          ...(files.length > 0 ? { files } : {}),
+          session_id: res.session_id || `tab-${tab.id}`,
         });
       }
 
@@ -897,8 +891,6 @@ async function handleDownstreamCommand(cmd) {
         type: "cmd:send_message",
         text,
         title: cmd.title || null,
-        require_reply: Boolean(cmd.require_reply),
-        timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : null,
         attachments,
       });
       if (!res?.ok) {
@@ -908,11 +900,8 @@ async function handleDownstreamCommand(cmd) {
         });
       }
       const resolvedSid = res.session_id || target.info?.sessionId || sessionId || undefined;
-      const files = await downloadMediaList(res.media, resolvedSid);
       return reply(true, {
         session_id: resolvedSid,
-        ...(typeof res.reply === "string" ? { reply: res.reply } : {}),
-        ...(files.length > 0 ? { files } : {}),
       });
     }
 
@@ -1050,10 +1039,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (typeof tabId === "number" && message.state) {
           await upsertTabState(tabId, message.state);
         }
+        let eventPayload = message.event;
+        if (
+          eventPayload &&
+          eventPayload.type === "session.turn.completed" &&
+          Array.isArray(message.media) &&
+          message.media.length > 0
+        ) {
+          const files = await downloadMediaList(
+            message.media,
+            eventPayload.session_id || "default",
+          );
+          if (files.length > 0) {
+            eventPayload = { ...eventPayload, files };
+          }
+        }
         await ensureNativeConnected();
         const sent = sendToNative({
           type: "event",
-          event: message.event,
+          event: eventPayload,
         });
         sendResponse({ ok: sent });
         return;
