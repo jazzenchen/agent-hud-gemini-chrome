@@ -88,6 +88,8 @@ async function buildHelloMessage() {
       focus: true,
       quota: true,
       hud_call: true,
+      files: true,
+      downloads: true,
     },
   };
 }
@@ -457,6 +459,118 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sanitizePathSegment(value, fallback) {
+  const cleaned = String(value || "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^\.+/, "")
+    .replace(/\.{2,}/g, "_")
+    .slice(0, 64);
+  return cleaned || fallback;
+}
+
+function extensionFromMime(mime) {
+  const m = String(mime || "").toLowerCase().split(";")[0].trim();
+  const map = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "application/pdf": "pdf",
+    "text/plain": "txt",
+    "text/markdown": "md",
+    "application/json": "json",
+    "text/csv": "csv",
+    "text/html": "html",
+  };
+  return map[m] || "";
+}
+
+async function downloadOneMedia(mediaItem, sessionId, index) {
+  if (!mediaItem || typeof mediaItem.url !== "string" || !mediaItem.url) return null;
+
+  const safeSession = sanitizePathSegment(sessionId, "default");
+  let baseName = sanitizePathSegment(mediaItem.name, `media-${Date.now()}-${index + 1}`);
+  if (!/\.[a-zA-Z0-9]{1,6}$/.test(baseName)) {
+    const ext = extensionFromMime(mediaItem.mime) || (mediaItem.kind === "video" ? "mp4" : mediaItem.kind === "image" ? "png" : "bin");
+    baseName = `${baseName}.${ext}`;
+  }
+  const filename = `agent-hud/${AGENT_ID}/${safeSession}/${baseName}`;
+
+  let downloadId;
+  try {
+    downloadId = await chrome.downloads.download({
+      url: mediaItem.url,
+      filename,
+      saveAs: false,
+      conflictAction: "uniquify",
+    });
+  } catch (err) {
+    console.warn("[agent-hud-gemini] chrome.downloads.download failed:", err);
+    return null;
+  }
+
+  const finished = await new Promise((resolve) => {
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      chrome.downloads.onChanged.removeListener(onChanged);
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const onChanged = (delta) => {
+      if (delta.id !== downloadId) return;
+      if (delta.state?.current === "complete") {
+        done(true);
+      } else if (delta.state?.current === "interrupted") {
+        done(false);
+      }
+    };
+
+    const timer = setTimeout(() => done(false), 30000);
+    chrome.downloads.onChanged.addListener(onChanged);
+
+    void (async () => {
+      try {
+        const items = await chrome.downloads.search({ id: downloadId });
+        if (items[0]?.state === "complete") done(true);
+        else if (items[0]?.state === "interrupted") done(false);
+      } catch {
+        done(false);
+      }
+    })();
+  });
+
+  if (!finished) return null;
+
+  try {
+    const items = await chrome.downloads.search({ id: downloadId });
+    const item = items[0];
+    if (!item?.filename) return null;
+    return {
+      path: item.filename,
+      name: baseName,
+      ...(mediaItem.mime || item.mime ? { mime: mediaItem.mime || item.mime } : {}),
+      ...(mediaItem.kind ? { kind: mediaItem.kind } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function downloadMediaList(mediaList, sessionId) {
+  if (!Array.isArray(mediaList) || mediaList.length === 0) return [];
+  const results = [];
+  for (let i = 0; i < Math.min(mediaList.length, 8); i++) {
+    const downloaded = await downloadOneMedia(mediaList[i], sessionId, i);
+    if (downloaded) results.push(downloaded);
+  }
+  return results;
+}
+
 async function invokeHudCall(method, args = {}, timeoutMs = 15000) {
   const connected = await ensureNativeConnected();
   if (!connected) {
@@ -656,6 +770,7 @@ async function handleDownstreamCommand(cmd) {
       ok: Boolean(ok),
       ...(extra.session_id ? { session_id: extra.session_id } : {}),
       ...(typeof extra.reply === "string" ? { reply: extra.reply } : {}),
+      ...(Array.isArray(extra.files) && extra.files.length > 0 ? { files: extra.files } : {}),
       ...(extra.error ? { error: extra.error } : {}),
       ...(extra.quota ? { quota: extra.quota } : {}),
     };
@@ -713,13 +828,17 @@ async function handleDownstreamCommand(cmd) {
           title: cmd.title || null,
           require_reply: Boolean(cmd.require_reply),
           timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : null,
+          attachments: Array.isArray(cmd.attachments) ? cmd.attachments : [],
         });
         if (!res?.ok) {
           return reply(false, { error: res?.error || "Failed to send initial message" });
         }
+        const resolvedSid = res.session_id || `tab-${tab.id}`;
+        const files = await downloadMediaList(res.media, resolvedSid);
         return reply(true, {
-          session_id: res.session_id || `tab-${tab.id}`,
+          session_id: resolvedSid,
           ...(typeof res.reply === "string" ? { reply: res.reply } : {}),
+          ...(files.length > 0 ? { files } : {}),
         });
       }
 
@@ -729,14 +848,19 @@ async function handleDownstreamCommand(cmd) {
 
     if (action === "send_message") {
       const text = typeof cmd.text === "string" ? cmd.text : "";
-      if (!text.trim()) {
+      const attachments = Array.isArray(cmd.attachments) ? cmd.attachments : [];
+      if (!text.trim() && attachments.length === 0) {
         return reply(false, { error: "Missing message text" });
       }
       let target = await resolveTargetTab(sessionId, false);
       if (!target) {
         const prefix = await getPreferredAccountPrefix();
+        const targetPath =
+          sessionId && !sessionId.startsWith("tab-") && !sessionId.startsWith("gem-")
+            ? `/app/${encodeURIComponent(sessionId)}`
+            : "/app";
         const tab = await chrome.tabs.create({
-          url: `https://gemini.google.com${prefix}/app`,
+          url: `https://gemini.google.com${prefix}${targetPath}`,
           active: true,
         });
         const loaded = await waitForTabComplete(tab.id, 15000);
@@ -745,6 +869,28 @@ async function handleDownstreamCommand(cmd) {
         }
         await delay(800);
         target = { tab, info: null };
+      } else if (
+        sessionId &&
+        !sessionId.startsWith("tab-") &&
+        !sessionId.startsWith("gem-") &&
+        target.info?.sessionId !== sessionId &&
+        !(target.tab.url || "").includes(`/app/${sessionId}`)
+      ) {
+        // Navigate active Gemini tab to the requested sidebar session (SPA click first, else URL update)
+        const navRes = await sendTabMessageSafe(target.tab.id, {
+          type: "cmd:navigate_session",
+          session_id: sessionId,
+        });
+        if (navRes?.ok) {
+          await delay(500);
+        } else {
+          const prefix = await getPreferredAccountPrefix();
+          await chrome.tabs.update(target.tab.id, {
+            url: `https://gemini.google.com${prefix}/app/${encodeURIComponent(sessionId)}`,
+          });
+          await waitForTabComplete(target.tab.id, 15000);
+          await delay(700);
+        }
       }
 
       const res = await sendTabMessageSafe(target.tab.id, {
@@ -753,6 +899,7 @@ async function handleDownstreamCommand(cmd) {
         title: cmd.title || null,
         require_reply: Boolean(cmd.require_reply),
         timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : null,
+        attachments,
       });
       if (!res?.ok) {
         return reply(false, {
@@ -760,9 +907,12 @@ async function handleDownstreamCommand(cmd) {
           error: res?.error || "Failed to send message to Gemini",
         });
       }
+      const resolvedSid = res.session_id || target.info?.sessionId || sessionId || undefined;
+      const files = await downloadMediaList(res.media, resolvedSid);
       return reply(true, {
-        session_id: res.session_id || target.info?.sessionId || sessionId || undefined,
+        session_id: resolvedSid,
         ...(typeof res.reply === "string" ? { reply: res.reply } : {}),
+        ...(files.length > 0 ? { files } : {}),
       });
     }
 
@@ -930,6 +1080,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await removeTabState(tabId, true);
         }
         sendResponse({ ok: true });
+        return;
+      }
+
+      case "gemini:download_media": {
+        const files = await downloadMediaList(message.media, message.session_id || "default");
+        sendResponse({ ok: true, files });
         return;
       }
 

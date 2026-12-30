@@ -476,6 +476,8 @@
     lastReportedUsageSig: null,
     lastUrl: location.href,
     rafPending: false,
+    reportedSidebarIds: new Set(),
+    downloadedMediaUrls: new Set(),
   };
 
   function currentSnapshot() {
@@ -609,6 +611,16 @@
           title,
           message: getLatestModelText() || undefined,
         });
+        const turns = queryAllFirstMatching(SELECTORS.modelTurns);
+        if (turns.length > 0) {
+          const media = await collectGeneratedMedia(turns[turns.length - 1], true);
+          if (media.length > 0) {
+            await notifyBackground("gemini:download_media", {
+              session_id: activeSessionId,
+              media,
+            });
+          }
+        }
       } else {
         await notifyBackground("gemini:state");
       }
@@ -656,8 +668,225 @@
       await notifyBackground("gemini:state");
     }
 
-    // Scan assistant messages for fenced `agenthud` command blocks
+    // Scan assistant messages for fenced `agenthud` command blocks & sidebar sessions
     scanAgentHudCommandBlocks();
+    await scanSidebarSessions();
+  }
+
+  async function scanSidebarSessions() {
+    if (getPageType() !== "chat") return;
+    const links = document.querySelectorAll('conversations-list a[href*="/app/"], nav a[href*="/app/"], a[href*="/app/"]');
+    let count = 0;
+    for (const a of links) {
+      if (count >= 20) break;
+      const href = a.getAttribute("href") || "";
+      const match = href.match(/(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]+)/);
+      if (!match) continue;
+      const id = match[1];
+      if (!id || id === "new") continue;
+      count += 1;
+      if (id === state.sessionId || state.reportedSidebarIds.has(id)) continue;
+      state.reportedSidebarIds.add(id);
+      const rawTitle = (a.textContent || a.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+      const title = rawTitle ? rawTitle.slice(0, 120) : `Gemini · ${id.slice(0, 8)}`;
+      await emitEvent({
+        type: "session.created",
+        session_id: id,
+        title,
+      });
+    }
+  }
+
+  async function executeNavigateSession(sessionId) {
+    if (!sessionId) return { ok: false, error: "Missing session_id" };
+    const links = document.querySelectorAll('conversations-list a[href*="/app/"], nav a[href*="/app/"], a[href*="/app/"]');
+    for (const a of links) {
+      const href = a.getAttribute("href") || "";
+      if (href.includes(`/app/${sessionId}`)) {
+        a.click();
+        return { ok: true, session_id: sessionId };
+      }
+    }
+    return { ok: false, error: "Sidebar link not found" };
+  }
+
+  const MAX_BLOB_MEDIA_BYTES = 25 * 1024 * 1024;
+
+  function readBlobAsDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+      reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function guessNameFromUrl(url, fallback) {
+    try {
+      const u = new URL(url, location.href);
+      const seg = u.pathname.split("/").filter(Boolean).pop();
+      if (seg && seg.length <= 80 && !seg.startsWith("blob:")) {
+        return seg;
+      }
+    } catch {
+      // ignore
+    }
+    return fallback;
+  }
+
+  async function resolveDownloadableUrl(rawUrl) {
+    if (!rawUrl) return null;
+    if (rawUrl.startsWith("blob:")) {
+      try {
+        const res = await fetch(rawUrl);
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        if (blob.size === 0 || blob.size > MAX_BLOB_MEDIA_BYTES) return null;
+        const dataUrl = await readBlobAsDataUrl(blob);
+        if (!dataUrl) return null;
+        return { url: dataUrl, mime: blob.type || "" };
+      } catch {
+        return null;
+      }
+    }
+    if (/^(?:https?:|data:)/i.test(rawUrl)) {
+      return { url: rawUrl, mime: "" };
+    }
+    return null;
+  }
+
+  async function collectGeneratedMedia(turnEl, deduplicateAcrossTurns = false) {
+    if (!turnEl) return [];
+    const seen = new Set();
+    const candidates = [];
+
+    // 1. Generated images (>= 128x128, excluding avatars/icons/Agent HUD bars)
+    for (const img of turnEl.querySelectorAll("img")) {
+      if (img.closest('[data-agenthud-bar="1"], bard-avatar, .avatar, .user-avatar')) continue;
+      const alt = (img.getAttribute("alt") || "").toLowerCase();
+      if (/\b(?:avatar|profile|icon|logo)\b/.test(alt)) continue;
+      const src = img.currentSrc || img.src || "";
+      if (!src || src.startsWith("data:image/svg+xml")) continue;
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w < 128 || (img.naturalHeight > 0 && h < 128)) continue;
+      if (seen.has(src)) continue;
+      seen.add(src);
+      candidates.push({
+        rawUrl: src,
+        name: guessNameFromUrl(src, `gemini-image-${candidates.length + 1}.png`),
+        mime: "image/png",
+        kind: "image",
+      });
+    }
+
+    // 2. Generated videos
+    for (const video of turnEl.querySelectorAll("video")) {
+      if (video.closest('[data-agenthud-bar="1"]')) continue;
+      const src =
+        video.currentSrc ||
+        video.src ||
+        video.querySelector("source[src]")?.getAttribute("src") ||
+        "";
+      if (!src || seen.has(src)) continue;
+      seen.add(src);
+      candidates.push({
+        rawUrl: src,
+        name: guessNameFromUrl(src, `gemini-video-${candidates.length + 1}.mp4`),
+        mime: "video/mp4",
+        kind: "video",
+      });
+    }
+
+    // 3. Explicit <a download> file links
+    for (const a of turnEl.querySelectorAll("a[download]")) {
+      if (a.closest('[data-agenthud-bar="1"]')) continue;
+      const href = a.href || "";
+      if (!href || seen.has(href)) continue;
+      seen.add(href);
+      const downloadAttr = (a.getAttribute("download") || "").trim();
+      candidates.push({
+        rawUrl: href,
+        name: downloadAttr || guessNameFromUrl(href, `gemini-file-${candidates.length + 1}`),
+        mime: "",
+        kind: "file",
+      });
+    }
+
+    const media = [];
+    for (const c of candidates.slice(0, 8)) {
+      if (deduplicateAcrossTurns && state.downloadedMediaUrls.has(c.rawUrl)) continue;
+      const resolved = await resolveDownloadableUrl(c.rawUrl);
+      if (!resolved) continue;
+      state.downloadedMediaUrls.add(c.rawUrl);
+      media.push({
+        url: resolved.url,
+        name: c.name,
+        mime: resolved.mime || c.mime,
+        kind: c.kind,
+      });
+    }
+    return media;
+  }
+
+  async function attachFilesToComposer(composer, attachments) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return;
+
+    const dt = new DataTransfer();
+    for (const att of attachments) {
+      if (!att || typeof att.base64 !== "string") continue;
+      const binary = atob(att.base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const file = new File([bytes], att.name || "attachment.bin", {
+        type: att.mime || "application/octet-stream",
+      });
+      dt.items.add(file);
+    }
+    if (dt.files.length === 0) return;
+
+    // Prefer <input type="file"> near the composer, else any file input on the page
+    const scope = composer.closest("form, input-container, .input-area-container") || document;
+    const fileInput =
+      scope.querySelector('input[type="file"]') || document.querySelector('input[type="file"]');
+
+    if (fileInput) {
+      try {
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event("input", { bubbles: true }));
+        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        await delay(400);
+        return;
+      } catch {
+        // Fall through to paste/drop fallback
+      }
+    }
+
+    // Fallback: paste / drop DataTransfer onto the composer
+    composer.focus();
+    try {
+      const pasteEvent = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      composer.dispatchEvent(pasteEvent);
+    } catch {
+      // ignore if browser restricts synthetic ClipboardEvent
+    }
+    try {
+      const dropEvent = new DragEvent("drop", {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: dt,
+      });
+      composer.dispatchEvent(dropEvent);
+    } catch {
+      // ignore
+    }
+    await delay(400);
   }
 
   const ALLOWED_HUD_METHODS = new Set([
@@ -956,7 +1185,14 @@
     if (!composer) {
       return { ok: false, error: "Gemini composer (rich-textarea / ql-editor) not found" };
     }
-    await fillComposer(composer, text);
+    const attachments = Array.isArray(options.attachments) ? options.attachments : [];
+    if (attachments.length > 0) {
+      await attachFilesToComposer(composer, attachments);
+    }
+
+    if (text && text.length > 0) {
+      await fillComposer(composer, text);
+    }
     return { ok: true, session_id: state.sessionId || extractConversationId() || null };
   }
 
@@ -989,7 +1225,14 @@
         beforeCount > 0 ? extractCleanModelText(beforeTurns[beforeCount - 1]) : "";
     }
 
-    await fillComposer(composer, text);
+    const attachments = Array.isArray(options.attachments) ? options.attachments : [];
+    if (attachments.length > 0) {
+      await attachFilesToComposer(composer, attachments);
+    }
+
+    if (text && text.length > 0) {
+      await fillComposer(composer, text);
+    }
 
     // Wait briefly (100-500ms) for Gemini's Angular send button to appear/enable
     await delay(120);
@@ -1064,6 +1307,8 @@
       const streaming = isStreamingNow();
       if (hasNewReply && latestReply.length > 0 && !streaming && Date.now() - lastChangeAt >= 1500) {
         const sessionId = extractConversationId() || state.sessionId || null;
+        const lastTurn = currentTurns[currentCount - 1];
+        const media = await collectGeneratedMedia(lastTurn, false);
         if (sessionId) {
           state.sessionId = sessionId;
           state.streaming = false;
@@ -1082,6 +1327,7 @@
           ok: true,
           session_id: sessionId,
           reply: latestReply,
+          ...(media.length > 0 ? { media } : {}),
         };
       }
     }
@@ -1155,8 +1401,12 @@
             await executeSendMessage(message.text || "", {
               require_reply: Boolean(message.require_reply),
               timeout_ms: message.timeout_ms,
+              attachments: Array.isArray(message.attachments) ? message.attachments : [],
             }),
           );
+          return;
+        case "cmd:navigate_session":
+          sendResponse(await executeNavigateSession(message.session_id || ""));
           return;
         case "cmd:inject_text":
           sendResponse(await executeInjectText(message.text || ""));
