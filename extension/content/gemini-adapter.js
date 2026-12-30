@@ -13,6 +13,8 @@
 
 (() => {
   if (window !== window.top) return;
+  if (globalThis.__AGENT_HUD_GEMINI_ADAPTER__) return;
+  globalThis.__AGENT_HUD_GEMINI_ADAPTER__ = true;
 
   const SELECTORS = {
     composer: [

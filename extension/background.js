@@ -302,7 +302,20 @@ async function sendTabMessageSafe(tabId, payload) {
   try {
     return await chrome.tabs.sendMessage(tabId, payload);
   } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
+    const msg = err?.message || String(err);
+    if (/Receiving end does not exist|Could not establish connection/i.test(msg)) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ["content/gemini-adapter.js"],
+        });
+        await delay(150);
+        return await chrome.tabs.sendMessage(tabId, payload);
+      } catch (injectErr) {
+        return { ok: false, error: injectErr?.message || String(injectErr) };
+      }
+    }
+    return { ok: false, error: msg };
   }
 }
 
