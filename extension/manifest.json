@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Agent HUD for Gemini",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "description": "Connects Google Gemini Web tabs to Agent HUD via port-free Chrome Native Messaging.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz/cUDpFCIqo28Omh0OWkl1hfBh94e9CBaRx33pg8wnPUw8UWAN9GPB+BVKntnisQcGGuetUVYbBOSKaYr9s1Jvwoj2i/EeWG5yR1iBBijBqacizb9E8q1+eMxQfu85+GxnfYtYwCc8CtCbqjzmmAPVwLWRf1YNi+lV9kwmjZl3rDtDm71g3epiOI9We2Il6cp276c/zoNHzaeyS+9v0jHopzGke8sJ4BpWHt0iT7CUo3RGZcd1UN1b8hHMvid7z4yuXdlIEyDUy/XZ9bmpTIshgjd4nhq/co/oL4dexyTIuVbdCv2LppmjfCVN2oPaH4mvvNn4d73ps9So7NSJ3rKQIDAQAB",
   "permissions": [
