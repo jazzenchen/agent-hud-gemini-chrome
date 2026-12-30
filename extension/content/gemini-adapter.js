@@ -740,7 +740,7 @@
 
     const sendBackBtn = document.createElement("button");
     sendBackBtn.type = "button";
-    sendBackBtn.textContent = "Send result back to chat";
+    sendBackBtn.textContent = "Resend";
     sendBackBtn.style.cssText =
       "cursor:pointer;border:1px solid rgba(59,130,246,0.45);border-radius:7px;padding:4px 10px;" +
       "font-size:12px;font-weight:500;background:transparent;color:inherit;display:none;";
@@ -756,6 +756,9 @@
 
     let lastResultText = "";
 
+    const buildReplyText = (resultJson) =>
+      `[Agent HUD Result: ${cmd.method}]\n\`\`\`json\n${resultJson}\n\`\`\``;
+
     runBtn.addEventListener("click", async () => {
       runBtn.disabled = true;
       runBtn.textContent = "Running…";
@@ -764,40 +767,57 @@
       outputPre.style.display = "none";
       sendBackBtn.style.display = "none";
 
+      let callOk = false;
+      let callError = "";
       try {
         const res = await chrome.runtime.sendMessage({
           type: "gemini:hud_call",
           method: cmd.method,
           arguments: cmd.arguments,
         });
-        const formatted = JSON.stringify(res?.ok ? res.result : { ok: false, error: res?.error || "Unknown error" }, null, 2);
-        lastResultText = formatted.length > 3000 ? `${formatted.slice(0, 3000)}\n…(truncated)` : formatted;
-
-        statusLine.textContent = res?.ok
-          ? `Agent HUD (${cmd.method}) succeeded.`
-          : `Agent HUD (${cmd.method}) failed: ${res?.error || "Unknown error"}`;
-        outputPre.textContent = lastResultText;
-        outputPre.style.display = "block";
-        sendBackBtn.style.display = "inline-block";
+        callOk = Boolean(res?.ok);
+        callError = res?.error || "Unknown error";
+        const formatted = JSON.stringify(
+          callOk ? res.result : { ok: false, error: callError },
+          null,
+          2,
+        );
+        lastResultText =
+          formatted.length > 3000 ? `${formatted.slice(0, 3000)}\n…(truncated)` : formatted;
       } catch (err) {
-        lastResultText = JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2);
-        statusLine.textContent = `Error: ${err?.message || String(err)}`;
-        outputPre.textContent = lastResultText;
-        outputPre.style.display = "block";
-      } finally {
-        runBtn.disabled = false;
-        runBtn.textContent = "Run again";
+        callOk = false;
+        callError = err?.message || String(err);
+        lastResultText = JSON.stringify({ ok: false, error: callError }, null, 2);
       }
+
+      outputPre.textContent = lastResultText;
+      outputPre.style.display = "block";
+      sendBackBtn.style.display = "inline-block";
+
+      // Automatically send the hud_result back into Gemini chat (no second click required)
+      const sendRes = await executeSendMessage(buildReplyText(lastResultText));
+      if (sendRes?.ok) {
+        statusLine.textContent = callOk
+          ? `Completed & sent to Gemini (${cmd.method}).`
+          : `Failed (${callError}) & sent to Gemini.`;
+      } else {
+        const sendErr = sendRes?.error || "Could not submit message";
+        statusLine.textContent = callOk
+          ? `Completed (${cmd.method}), but auto-send failed (${sendErr}) — click Resend.`
+          : `Failed (${callError}); auto-send failed (${sendErr}) — click Resend.`;
+      }
+
+      runBtn.disabled = false;
+      runBtn.textContent = "Run again";
     });
 
     sendBackBtn.addEventListener("click", async () => {
       if (!lastResultText) return;
       sendBackBtn.disabled = true;
-      const replyText = `[Agent HUD Result: ${cmd.method}]\n\`\`\`json\n${lastResultText}\n\`\`\``;
-      const res = await executeSendMessage(replyText);
+      const res = await executeSendMessage(buildReplyText(lastResultText));
       statusLine.textContent = res?.ok
-        ? "Sent Agent HUD result back to Gemini chat."
-        : `Could not send result: ${res?.error || "Failed"}`;
+        ? `Resent Agent HUD result (${cmd.method}) to Gemini.`
+        : `Could not resend result: ${res?.error || "Failed"}`;
       sendBackBtn.disabled = false;
     });
 
