@@ -351,6 +351,12 @@ function handleExtensionMessage(msg) {
 let ctlServer = null;
 
 function dispatchCtlCommand(cmd, timeoutMs = 20000) {
+  const effectiveTimeout =
+    typeof cmd.timeout_ms === "number" && cmd.timeout_ms > 0
+      ? cmd.timeout_ms + 5000
+      : cmd.require_reply
+        ? 125000
+        : timeoutMs;
   return new Promise((resolve) => {
     const id = cmd.id || `ctl-${crypto.randomUUID()}`;
     const frame = {
@@ -360,6 +366,8 @@ function dispatchCtlCommand(cmd, timeoutMs = 20000) {
       ...(cmd.session_id ? { session_id: cmd.session_id } : {}),
       ...(typeof cmd.text === "string" ? { text: cmd.text } : {}),
       ...(typeof cmd.title === "string" ? { title: cmd.title } : {}),
+      ...(cmd.require_reply ? { require_reply: true } : {}),
+      ...(typeof cmd.timeout_ms === "number" ? { timeout_ms: cmd.timeout_ms } : {}),
     };
 
     const timer = setTimeout(() => {
@@ -370,7 +378,7 @@ function dispatchCtlCommand(cmd, timeoutMs = 20000) {
         ok: false,
         error: "Timed out waiting for Chrome extension response",
       });
-    }, timeoutMs);
+    }, effectiveTimeout);
 
     pendingCtlCommands.set(id, { resolve, timer });
 

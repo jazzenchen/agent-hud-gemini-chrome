@@ -204,15 +204,26 @@
       .slice(0, 1000);
   }
 
+  function extractCleanModelText(turnEl, maxLen = 16000) {
+    if (!turnEl) return "";
+    const target = turnEl.querySelector(".markdown, message-content") || turnEl;
+    const clone = target.cloneNode(true);
+    for (const unwanted of clone.querySelectorAll(
+      '[data-agenthud-bar="1"], message-actions, .response-footer, feedback-buttons',
+    )) {
+      unwanted.remove();
+    }
+    return (clone.innerText || clone.textContent || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+      .slice(0, maxLen);
+  }
+
   function getLatestModelText() {
     const turns = queryAllFirstMatching(SELECTORS.modelTurns);
     if (turns.length === 0) return "";
-    const last = turns[turns.length - 1];
-    const markdown = last.querySelector(".markdown, message-content") || last;
-    return (markdown.innerText || markdown.textContent || "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 2000);
+    return extractCleanModelText(turns[turns.length - 1], 2000);
   }
 
   function hasWaitingPrompt() {
@@ -949,10 +960,13 @@
     return { ok: true, session_id: state.sessionId || extractConversationId() || null };
   }
 
-  async function executeSendMessage(text) {
+  async function executeSendMessage(text, options = {}) {
     if (getPageType() !== "chat") {
       return { ok: false, error: "Current Gemini tab is not a chat page" };
     }
+
+    const requireReply = Boolean(options.require_reply);
+    const maxWaitMs = Math.max(15000, (Number(options.timeout_ms) || 120000) - 4000);
 
     // Wait briefly for composer to mount (works even in background tabs without rAF)
     let composer = null;
@@ -963,6 +977,16 @@
     }
     if (!composer) {
       return { ok: false, error: "Gemini composer (rich-textarea / ql-editor) not found" };
+    }
+
+    // Snapshot existing assistant turns BEFORE submitting when waiting for a reply
+    let beforeCount = 0;
+    let beforeLastText = "";
+    if (requireReply) {
+      const beforeTurns = queryAllFirstMatching(SELECTORS.modelTurns);
+      beforeCount = beforeTurns.length;
+      beforeLastText =
+        beforeCount > 0 ? extractCleanModelText(beforeTurns[beforeCount - 1]) : "";
     }
 
     await fillComposer(composer, text);
@@ -1002,11 +1026,78 @@
       );
     }
 
-    // Return immediately after submitting (do not block waiting for streaming/URL redirect)
-    scheduleEvaluation();
+    // Fast path: when require_reply is falsy, return immediately after submitting
+    if (!requireReply) {
+      scheduleEvaluation();
+      return {
+        ok: true,
+        session_id: extractConversationId() || state.sessionId || null,
+      };
+    }
+
+    // Round-trip path: poll with setTimeout every 300ms (never rAF — works in background tabs!)
+    const deadline = Date.now() + maxWaitMs;
+    let latestReply = "";
+    let hasNewReply = false;
+    let lastChangeAt = Date.now();
+
+    while (Date.now() < deadline) {
+      await delay(300);
+
+      const currentTurns = queryAllFirstMatching(SELECTORS.modelTurns);
+      const currentCount = currentTurns.length;
+      const candidateText =
+        currentCount > 0 ? extractCleanModelText(currentTurns[currentCount - 1]) : "";
+
+      const isNewTurn =
+        currentCount > beforeCount ||
+        (currentCount > 0 && candidateText.length > 0 && candidateText !== beforeLastText);
+
+      if (isNewTurn && candidateText.length > 0) {
+        hasNewReply = true;
+        if (candidateText !== latestReply) {
+          latestReply = candidateText;
+          lastChangeAt = Date.now();
+        }
+      }
+
+      const streaming = isStreamingNow();
+      if (hasNewReply && latestReply.length > 0 && !streaming && Date.now() - lastChangeAt >= 1500) {
+        const sessionId = extractConversationId() || state.sessionId || null;
+        if (sessionId) {
+          state.sessionId = sessionId;
+          state.streaming = false;
+          const turnId = state.activeTurnId || nextTurnId();
+          state.activeTurnId = null;
+          await emitEvent({
+            type: "session.turn.completed",
+            session_id: sessionId,
+            turn_id: turnId,
+            title: extractTitle(),
+            message: latestReply,
+          });
+        }
+        scheduleEvaluation();
+        return {
+          ok: true,
+          session_id: sessionId,
+          reply: latestReply,
+        };
+      }
+    }
+
+    const sessionId = extractConversationId() || state.sessionId || null;
+    if (latestReply.length > 0) {
+      return {
+        ok: true,
+        session_id: sessionId,
+        reply: latestReply,
+      };
+    }
     return {
-      ok: true,
-      session_id: extractConversationId() || state.sessionId || null,
+      ok: false,
+      session_id: sessionId,
+      error: "Timed out waiting for reply",
     };
   }
 
@@ -1060,7 +1151,12 @@
           sendResponse({ ok: true, ...currentSnapshot() });
           return;
         case "cmd:send_message":
-          sendResponse(await executeSendMessage(message.text || ""));
+          sendResponse(
+            await executeSendMessage(message.text || "", {
+              require_reply: Boolean(message.require_reply),
+              timeout_ms: message.timeout_ms,
+            }),
+          );
           return;
         case "cmd:inject_text":
           sendResponse(await executeInjectText(message.text || ""));

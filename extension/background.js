@@ -655,6 +655,7 @@ async function handleDownstreamCommand(cmd) {
       id: cmdId,
       ok: Boolean(ok),
       ...(extra.session_id ? { session_id: extra.session_id } : {}),
+      ...(typeof extra.reply === "string" ? { reply: extra.reply } : {}),
       ...(extra.error ? { error: extra.error } : {}),
       ...(extra.quota ? { quota: extra.quota } : {}),
     };
@@ -710,11 +711,16 @@ async function handleDownstreamCommand(cmd) {
           type: "cmd:send_message",
           text: cmd.text,
           title: cmd.title || null,
+          require_reply: Boolean(cmd.require_reply),
+          timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : null,
         });
         if (!res?.ok) {
           return reply(false, { error: res?.error || "Failed to send initial message" });
         }
-        return reply(true, { session_id: res.session_id || `tab-${tab.id}` });
+        return reply(true, {
+          session_id: res.session_id || `tab-${tab.id}`,
+          ...(typeof res.reply === "string" ? { reply: res.reply } : {}),
+        });
       }
 
       const stateRes = await sendTabMessageSafe(tab.id, { type: "cmd:get_state" });
@@ -745,6 +751,8 @@ async function handleDownstreamCommand(cmd) {
         type: "cmd:send_message",
         text,
         title: cmd.title || null,
+        require_reply: Boolean(cmd.require_reply),
+        timeout_ms: typeof cmd.timeout_ms === "number" ? cmd.timeout_ms : null,
       });
       if (!res?.ok) {
         return reply(false, {
@@ -754,6 +762,7 @@ async function handleDownstreamCommand(cmd) {
       }
       return reply(true, {
         session_id: res.session_id || target.info?.sessionId || sessionId || undefined,
+        ...(typeof res.reply === "string" ? { reply: res.reply } : {}),
       });
     }
 
