@@ -1,8 +1,20 @@
 # Agent HUD for Gemini (Chrome Extension + Native Messaging Bridge)
 
-将 Google Gemini 网页版 (`https://gemini.google.com/*`) 接入 Agent HUD 标准 `custom-gemini` 插件系统的 Manifest V3 Chrome 扩展与本地 Native Messaging 桥接器（**完全无端口 / Port-Free**，通过 Chrome Native Messaging + Unix Domain Socket 双向通信）。
+将 Google Gemini 网页版 (`https://gemini.google.com/*`) **零配置**接入 Agent HUD 标准 `custom-gemini` 插件系统的 Manifest V3 Chrome 扩展（**完全无端口 / Port-Free**，无需运行终端脚本或安装 Node.js）。
 
-A production-ready Manifest V3 Chrome extension and zero-dependency Node.js Native Messaging host that connects Google Gemini Web (`https://gemini.google.com/*`) to Agent HUD's standard `custom-gemini` custom agent bridge without opening any TCP/HTTP ports.
+A zero-config Manifest V3 Chrome extension that connects Google Gemini Web (`https://gemini.google.com/*`) to Agent HUD's built-in `app.agenthud.bridge` (`custom-gemini`) without opening any TCP/HTTP ports, running terminal installers, or requiring Node.js.
+
+- **Fixed Extension ID**: `ghdejplmhbcoealepahhhciofmoohpna`
+
+---
+
+## 快速安装（零配置推荐）/ Quick Install (Zero-Config)
+
+1. 打开 `chrome://extensions` 并开启右上角 **开发者模式 (Developer mode)**。
+2. 点击 **加载已解压的扩展程序 (Load unpacked)**，选择本仓库下的 `extension/` 目录（`manifest.json` 内置固定公钥，扩展 ID 自动固定为 `ghdejplmhbcoealepahhhciofmoohpna`）。
+3. 扩展会自动连接 Agent HUD 内置的 `app.agenthud.bridge` 并上报自身信息。
+4. 打开 **Agent HUD → Settings → Experimental → Custom agents**，在发现的浏览器扩展列表中点击 **Enable** 即可完成授权！
+5. 打开或刷新任意 `https://gemini.google.com/app` 标签页，即可在 Agent HUD 中查看会话、双向发送消息与同步用量。
 
 ---
 
@@ -14,46 +26,27 @@ Gemini Web Tab (https://gemini.google.com/*)
        ↕ chrome.runtime messaging
   └─ extension/background.js              (MV3 service worker, chrome.storage.session, chrome.alarms)
        ↕ Chrome Native Messaging (stdin/stdout, 4-byte LE length-prefixed JSON)
-  └─ host/bridge.mjs                      (Zero-dependency Node.js >=20)
-       ├─→ <agent-hud-data-dir>/custom-bridge.sock   (Protocol v1 NDJSON bidirectional bridge)
-       ├─→ fallback: ~/.agent-hud/bin/agent-hud hook custom-gemini (upstream events when socket offline)
-       └─→ ~/.agent-hud/bridges/gemini-ctl.sock      (local CLI testing via scripts/ctl.mjs)
+  ├─→ [Primary / Zero-Config] app.agenthud.bridge (Agent HUD built-in native relay)
+  │     └─→ <agent-hud-data-dir>/custom-bridge.sock (Protocol v1 NDJSON)
+  └─→ [Fallback / Standalone] app.agenthud.gemini (host/bridge.mjs, Node.js >=20)
+        ├─→ <agent-hud-data-dir>/custom-bridge.sock
+        ├─→ fallback: ~/.agent-hud/bin/agent-hud hook custom-gemini
+        └─→ ~/.agent-hud/bridges/gemini-ctl.sock (local CLI testing via scripts/ctl.mjs)
 ```
 
 ---
 
-## 快速安装 / Quick Install
+## 独立桥接模式（可选 / Legacy Fallback）
 
-### 1. 加载 Chrome 扩展 / Load the Chrome Extension
-
-1. 打开 `chrome://extensions` 并开启右上角 **开发者模式 (Developer mode)**。
-2. 点击 **加载已解压的扩展程序 (Load unpacked)**，选择本仓库下的 `extension/` 目录。
-3. 复制扩展卡片上显示的 **Extension ID**（32 位 `a-p` 小写字母）。
-
-### 2. 安装 Native Messaging Host 并注册 `custom-gemini` / Install Host & Register
-
-需要 Node.js >= 20：
+如果你希望在无内置 `app.agenthud.bridge` 的旧版 Agent HUD 或无桌面端环境下使用命令行调试（`scripts/ctl.mjs`），可以安装独立 Node.js (>=20) 桥接器：
 
 ```bash
-./scripts/install.sh <YOUR_CHROME_EXTENSION_ID>
+./scripts/install.sh ghdejplmhbcoealepahhhciofmoohpna
 ```
 
-脚本会自动完成：
-- 生成 `host/run-bridge.sh`（固定当前 `node` 绝对路径，避免 Chrome 精简 `PATH` 导致找不到 `node`）。
-- 写入 `app.agenthud.gemini.json` 到 Chrome（以及本机已安装的 Chromium / Canary / Brave / Edge / Arc）的 `NativeMessagingHosts` 目录。
-- 在 Agent HUD 数据目录的 `custom-agents.json` 中注册 `"custom-gemini": "Gemini"`（不覆盖已有项）。
+脚本会自动生成 `host/run-bridge.sh`、写入 `app.agenthud.gemini.json` 到 Chrome `NativeMessagingHosts` 目录，并在 `custom-agents.json` 中注册 `"custom-gemini": "Gemini"`。
 
-### 3. 验证连接 / Verify
-
-1. 在 `chrome://extensions` 点击本扩展的刷新图标。
-2. 打开或刷新任意 `https://gemini.google.com/app` 标签页。
-3. 点击浏览器工具栏上的 **Agent HUD for Gemini** 图标，点击 **Test Ping** 与 **Sync Quota**。
-
----
-
-## 命令行调试 / CLI Testing (`scripts/ctl.mjs`)
-
-无需 Agent HUD 桌面端运行，也可直接通过本地控制套接字测试双向控制：
+### 命令行调试 / CLI Testing (`scripts/ctl.mjs`)
 
 ```bash
 # 查看桥接状态 / Check bridge & Agent HUD socket status
@@ -79,11 +72,13 @@ node scripts/ctl.mjs quota
 
 ## 协议说明 / Protocol v1
 
-通信格式为每行一个 UTF-8 JSON 对象（NDJSON），运行在 `<data_dir>/custom-bridge.sock` 上（按顺序探测 `AGENT_HUD_BRIDGE_SOCK`、`AGENTHUD_DATA_DIR`、`AGENT_HUD_DATA_DIR`、macOS `~/Library/Application Support/{app.agenthud.mac,app.agenthud.next,AgentHUD,AgentHUDPrivate}`、Linux `${XDG_DATA_HOME:-~/.local/share}/{app.agenthud.linux,AgentHUD,AgentHUDPrivate}`）。
-
 - **Handshake (Upstream)**:
   ```json
-  {"type":"hello","agent_id":"custom-gemini","name":"Gemini","version":1,"capabilities":{"send":true,"start":true,"interrupt":true,"focus":true,"quota":true}}
+  {"type":"hello","agent_id":"custom-gemini","name":"Gemini","version":1,"browser":"Chrome","extension_id":"ghdejplmhbcoealepahhhciofmoohpna","capabilities":{"send":true,"start":true,"interrupt":true,"focus":true,"quota":true}}
+  ```
+- **Handshake Ack (Downstream)**:
+  ```json
+  {"type":"hello_ack","ok":true,"enabled":true}
   ```
 - **Events (Upstream)**:
   `{"type":"event","event":{"type":"session.created"|"session.turn.started"|"session.turn.completed"|"session.waiting"|"session.ended","session_id":"...","turn_id":"...","title":"...","prompt":"...","message":"..."}}`

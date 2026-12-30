@@ -30,6 +30,9 @@ function renderState(state) {
   if (!state.nativeConnected) {
     els.statusPill.textContent = "Disconnected";
     els.statusPill.className = "pill pill-muted";
+  } else if (state.bridgeConnected && state.enabled === false) {
+    els.statusPill.textContent = "Pending Enable";
+    els.statusPill.className = "pill pill-warn";
   } else if (state.bridgeConnected) {
     els.statusPill.textContent = "Connected";
     els.statusPill.className = "pill pill-ok";
@@ -38,9 +41,13 @@ function renderState(state) {
     els.statusPill.className = "pill pill-warn";
   }
 
-  els.nativeStatus.textContent = state.nativeConnected ? "Connected" : "Offline";
+  els.nativeStatus.textContent = state.nativeConnected
+    ? state.nativeHost || "Connected"
+    : "Offline";
   els.bridgeStatus.textContent = state.bridgeConnected
-    ? "Socket Active"
+    ? state.enabled === false
+      ? "Enable in Agent HUD Settings"
+      : "Active"
     : state.nativeConnected
       ? "Fallback (CLI Hook)"
       : "Offline";
@@ -49,6 +56,10 @@ function renderState(state) {
 
   if (state.lastError) {
     els.errorBanner.textContent = state.lastError;
+    els.errorBanner.classList.remove("hidden");
+  } else if (state.bridgeConnected && state.enabled === false) {
+    els.errorBanner.textContent =
+      "Discovered by Agent HUD! Open Agent HUD → Settings → Experimental → Custom agents and click Enable.";
     els.errorBanner.classList.remove("hidden");
   } else {
     els.errorBanner.textContent = "";
@@ -169,16 +180,18 @@ els.btnFocusTab.addEventListener("click", async () => {
 
 els.btnPing.addEventListener("click", async () => {
   els.btnPing.disabled = true;
-  setFeedback("Pinging native host…");
+  setFeedback("Pinging Agent HUD bridge…");
   try {
     const res = await chrome.runtime.sendMessage({ type: "popup:ping" });
     if (res?.state) renderState(res.state);
     if (res?.ok) {
-      setFeedback(
-        res.pong?.bridgeConnected
-          ? "Pong! Native host + Agent HUD socket connected."
-          : "Pong! Native host alive (Agent HUD socket offline, hook fallback active).",
-      );
+      if (res.pong?.bridgeConnected && res.pong?.enabled === false) {
+        setFeedback("Connected! Click Enable in Agent HUD Settings → Custom agents.");
+      } else if (res.pong?.bridgeConnected) {
+        setFeedback("Pong! Connected to Agent HUD bridge.");
+      } else {
+        setFeedback("Pong! Native host alive (Agent HUD socket offline, hook fallback active).");
+      }
     } else {
       setFeedback(res?.error || "Native host did not respond.");
     }

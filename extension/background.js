@@ -1,8 +1,10 @@
 /**
  * Agent HUD for Gemini — Manifest V3 Service Worker
  *
- * Bridges Google Gemini Web tabs (https://gemini.google.com/*) with the local
- * Chrome Native Messaging host (`app.agenthud.gemini`) using Protocol v1.
+ * Bridges Google Gemini Web tabs (https://gemini.google.com/*) with Agent HUD:
+ * 1. Primary (zero-config): built-in unified host `app.agenthud.bridge`
+ *    (sends `hello` immediately for auto-discovery in Agent HUD Settings).
+ * 2. Fallback (standalone): legacy Node.js host `app.agenthud.gemini`.
  *
  * MV3 rules followed:
  * - No persistent state in module globals (all state persisted in chrome.storage.session).
@@ -11,7 +13,11 @@
  * - Returns true from chrome.runtime.onMessage for async responses.
  */
 
-const NATIVE_HOST_NAME = "app.agenthud.gemini";
+const UNIFIED_NATIVE_HOST = "app.agenthud.bridge";
+const FALLBACK_NATIVE_HOST = "app.agenthud.gemini";
+const AGENT_ID = "custom-gemini";
+const AGENT_NAME = "Gemini";
+const PROTOCOL_VERSION = 1;
 const RECONNECT_ALARM = "agenthud-gemini-reconnect";
 const GEMINI_URL_PATTERNS = ["https://gemini.google.com/*"];
 
@@ -20,7 +26,10 @@ let nativePort = null;
 
 const DEFAULT_SESSION_STATE = {
   nativeConnected: false,
+  nativeHost: null,
   bridgeConnected: false,
+  enabled: null,
+  receivedAck: false,
   socketPath: null,
   lastError: null,
   lastConnectedAt: null,
@@ -28,6 +37,32 @@ const DEFAULT_SESSION_STATE = {
   lastQuota: null,
   tabs: {},
 };
+
+function detectBrowserName() {
+  const ua = globalThis.navigator?.userAgent || "";
+  if (ua.includes("Edg/")) return "Edge";
+  if (ua.includes("OPR/")) return "Opera";
+  if (ua.includes("Chromium/")) return "Chromium";
+  return "Chrome";
+}
+
+function buildHelloMessage() {
+  return {
+    type: "hello",
+    agent_id: AGENT_ID,
+    name: AGENT_NAME,
+    version: PROTOCOL_VERSION,
+    browser: detectBrowserName(),
+    extension_id: chrome.runtime.id,
+    capabilities: {
+      send: true,
+      start: true,
+      interrupt: true,
+      focus: true,
+      quota: true,
+    },
+  };
+}
 
 async function readState() {
   const stored = await chrome.storage.session.get(Object.keys(DEFAULT_SESSION_STATE));
@@ -50,6 +85,9 @@ async function updateBadge() {
     if (!state.nativeConnected) {
       await chrome.action.setBadgeText({ text: "OFF" });
       await chrome.action.setBadgeBackgroundColor({ color: "#6B7280" });
+    } else if (state.bridgeConnected && state.enabled === false) {
+      await chrome.action.setBadgeText({ text: "NEW" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
     } else if (streaming) {
       await chrome.action.setBadgeText({ text: "RUN" });
       await chrome.action.setBadgeBackgroundColor({ color: "#2563EB" });
@@ -97,7 +135,7 @@ function sendToNative(message) {
   }
 }
 
-async function ensureNativeConnected(forceReconnect = false) {
+async function ensureNativeConnected(forceReconnect = false, hostName = UNIFIED_NATIVE_HOST) {
   if (nativePort && !forceReconnect) {
     return true;
   }
@@ -111,22 +149,36 @@ async function ensureNativeConnected(forceReconnect = false) {
   }
 
   try {
-    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    const port = chrome.runtime.connectNative(hostName);
     nativePort = port;
 
     port.onMessage.addListener((message) => {
-      void handleNativeMessage(message);
+      void handleNativeMessage(message, hostName);
     });
 
     port.onDisconnect.addListener(() => {
-      const errMsg = chrome.runtime.lastError?.message || "Native host disconnected";
+      const errMsg = chrome.runtime.lastError?.message || `Native host '${hostName}' disconnected`;
       if (nativePort === port) {
         nativePort = null;
       }
       void (async () => {
+        const prev = await readState();
+        // If unified host is unavailable before handshake completed, fall back to standalone host.
+        if (hostName === UNIFIED_NATIVE_HOST && !prev.receivedAck) {
+          await patchState({
+            nativeConnected: false,
+            bridgeConnected: false,
+            nativeHost: null,
+            lastError: errMsg,
+          });
+          await ensureNativeConnected(false, FALLBACK_NATIVE_HOST);
+          return;
+        }
         await patchState({
           nativeConnected: false,
           bridgeConnected: false,
+          nativeHost: null,
+          receivedAck: false,
           lastError: errMsg,
         });
         await updateBadge();
@@ -136,19 +188,29 @@ async function ensureNativeConnected(forceReconnect = false) {
 
     await patchState({
       nativeConnected: true,
+      nativeHost: hostName,
+      receivedAck: false,
       lastError: null,
       lastConnectedAt: Date.now(),
     });
     await updateBadge();
 
-    // Ask native host for immediate status/pong so bridgeConnected is accurate.
-    sendToNative({ type: "ping", id: `init-${Date.now()}` });
+    if (hostName === UNIFIED_NATIVE_HOST) {
+      sendToNative(buildHelloMessage());
+    } else {
+      sendToNative({ type: "ping", id: `init-${Date.now()}` });
+    }
     return true;
   } catch (err) {
     nativePort = null;
+    if (hostName === UNIFIED_NATIVE_HOST) {
+      return ensureNativeConnected(false, FALLBACK_NATIVE_HOST);
+    }
     await patchState({
       nativeConnected: false,
       bridgeConnected: false,
+      nativeHost: null,
+      receivedAck: false,
       lastError: err?.message || String(err),
     });
     await updateBadge();
@@ -157,20 +219,48 @@ async function ensureNativeConnected(forceReconnect = false) {
   }
 }
 
-async function handleNativeMessage(message) {
+async function handleNativeMessage(message, hostName) {
   if (!message || typeof message !== "object") return;
+
+  if (message.type === "hello_ack") {
+    const ok = Boolean(message.ok);
+    const enabled = typeof message.enabled === "boolean" ? message.enabled : ok;
+    await patchState({
+      nativeConnected: true,
+      nativeHost: hostName,
+      receivedAck: true,
+      bridgeConnected: ok,
+      enabled,
+      socketPath: message.socket_path || "app.agenthud.bridge (built-in)",
+      lastError: ok ? null : message.error || "Handshake rejected by Agent HUD",
+      lastPong: {
+        id: "hello_ack",
+        ts: Date.now(),
+        bridgeConnected: ok,
+        enabled,
+        hostName,
+      },
+    });
+    await updateBadge();
+    return;
+  }
 
   if (message.type === "pong" || message.type === "bridge_status") {
     await patchState({
       nativeConnected: true,
+      nativeHost: hostName,
+      receivedAck: true,
       bridgeConnected: Boolean(message.bridge_connected),
+      enabled: true,
       socketPath: message.socket_path || null,
       lastError: message.error || null,
       lastPong: {
         id: message.id || null,
         ts: Date.now(),
         bridgeConnected: Boolean(message.bridge_connected),
+        enabled: true,
         socketPath: message.socket_path || null,
+        hostName,
       },
     });
     await updateBadge();
@@ -220,7 +310,6 @@ async function resolveTargetTab(sessionId, preferStreaming = false) {
     if (match && openById.has(match.tabId)) {
       return { tab: openById.get(match.tabId), info: match };
     }
-    // Also check live tab URL in case storage wasn't updated yet
     for (const tab of openTabs) {
       if (tab.url && tab.url.includes(`/app/${sessionId}`)) {
         return { tab, info: cleanedTabs[String(tab.id)] || null };
@@ -287,7 +376,6 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
 
-    // Check immediately in case the tab is already complete
     void (async () => {
       try {
         const tab = await chrome.tabs.get(tabId);
@@ -480,7 +568,6 @@ async function handleDownstreamCommand(cmd) {
       }
       let target = await resolveTargetTab(sessionId, false);
       if (!target) {
-        // Open a fresh Gemini tab if none exist
         const prefix = await getPreferredAccountPrefix();
         const tab = await chrome.tabs.create({
           url: `https://gemini.google.com${prefix}/app`,
@@ -686,8 +773,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case "popup:reconnect": {
-        const ok = await ensureNativeConnected(true);
-        await delay(250);
+        const ok = await ensureNativeConnected(true, UNIFIED_NATIVE_HOST);
+        await delay(300);
         const state = await readState();
         sendResponse({ ok, state });
         return;
@@ -700,15 +787,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: state.lastError || "Native host unavailable", state });
           return;
         }
-        const pingId = `ping-${Date.now()}`;
-        sendToNative({ type: "ping", id: pingId });
-        // Wait up to 1.5s for pong to update chrome.storage.session
-        for (let i = 0; i < 15; i++) {
-          await delay(100);
-          const state = await readState();
-          if (state.lastPong?.id === pingId) {
-            sendResponse({ ok: true, pong: state.lastPong, state });
-            return;
+        const before = await readState();
+        const startedAt = Date.now();
+        if (before.nativeHost === UNIFIED_NATIVE_HOST) {
+          sendToNative(buildHelloMessage());
+          for (let i = 0; i < 15; i++) {
+            await delay(100);
+            const state = await readState();
+            if (state.lastPong?.ts && state.lastPong.ts >= startedAt) {
+              sendResponse({ ok: true, pong: state.lastPong, state });
+              return;
+            }
+          }
+        } else {
+          const pingId = `ping-${startedAt}`;
+          sendToNative({ type: "ping", id: pingId });
+          for (let i = 0; i < 15; i++) {
+            await delay(100);
+            const state = await readState();
+            if (state.lastPong?.id === pingId) {
+              sendResponse({ ok: true, pong: state.lastPong, state });
+              return;
+            }
           }
         }
         const state = await readState();
