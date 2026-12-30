@@ -1,0 +1,761 @@
+/**
+ * Agent HUD for Gemini — Manifest V3 Service Worker
+ *
+ * Bridges Google Gemini Web tabs (https://gemini.google.com/*) with the local
+ * Chrome Native Messaging host (`app.agenthud.gemini`) using Protocol v1.
+ *
+ * MV3 rules followed:
+ * - No persistent state in module globals (all state persisted in chrome.storage.session).
+ * - All chrome.* API calls use async/await exclusively.
+ * - Uses chrome.alarms for periodic reconnects instead of setInterval.
+ * - Returns true from chrome.runtime.onMessage for async responses.
+ */
+
+const NATIVE_HOST_NAME = "app.agenthud.gemini";
+const RECONNECT_ALARM = "agenthud-gemini-reconnect";
+const GEMINI_URL_PATTERNS = ["https://gemini.google.com/*"];
+
+// Non-serializable live runtime handle (cannot be stored in chrome.storage).
+let nativePort = null;
+
+const DEFAULT_SESSION_STATE = {
+  nativeConnected: false,
+  bridgeConnected: false,
+  socketPath: null,
+  lastError: null,
+  lastConnectedAt: null,
+  lastPong: null,
+  lastQuota: null,
+  tabs: {},
+};
+
+async function readState() {
+  const stored = await chrome.storage.session.get(Object.keys(DEFAULT_SESSION_STATE));
+  return {
+    ...DEFAULT_SESSION_STATE,
+    ...stored,
+    tabs: stored.tabs && typeof stored.tabs === "object" ? stored.tabs : {},
+  };
+}
+
+async function patchState(patch) {
+  await chrome.storage.session.set(patch);
+}
+
+async function updateBadge() {
+  try {
+    const state = await readState();
+    const tabEntries = Object.values(state.tabs);
+    const streaming = tabEntries.some((t) => t.streaming);
+    if (!state.nativeConnected) {
+      await chrome.action.setBadgeText({ text: "OFF" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#6B7280" });
+    } else if (streaming) {
+      await chrome.action.setBadgeText({ text: "RUN" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#2563EB" });
+    } else if (state.bridgeConnected) {
+      const count = tabEntries.filter((t) => t.pageType === "chat").length;
+      await chrome.action.setBadgeText({ text: count > 0 ? String(count) : "ON" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#10B981" });
+    } else {
+      await chrome.action.setBadgeText({ text: "HOOK" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#F59E0B" });
+    }
+  } catch (err) {
+    console.warn("[agent-hud-gemini] updateBadge failed:", err);
+  }
+}
+
+async function scheduleReconnectAlarm(delayInMinutes = 0.5) {
+  try {
+    await chrome.alarms.create(RECONNECT_ALARM, {
+      delayInMinutes,
+      periodInMinutes: 1,
+    });
+  } catch (err) {
+    console.warn("[agent-hud-gemini] alarm schedule failed:", err);
+  }
+}
+
+function sendToNative(message) {
+  if (!nativePort) {
+    return false;
+  }
+  try {
+    nativePort.postMessage(message);
+    return true;
+  } catch (err) {
+    console.warn("[agent-hud-gemini] postMessage failed:", err);
+    nativePort = null;
+    void patchState({
+      nativeConnected: false,
+      bridgeConnected: false,
+      lastError: err?.message || String(err),
+    });
+    void updateBadge();
+    return false;
+  }
+}
+
+async function ensureNativeConnected(forceReconnect = false) {
+  if (nativePort && !forceReconnect) {
+    return true;
+  }
+  if (nativePort && forceReconnect) {
+    try {
+      nativePort.disconnect();
+    } catch {
+      // ignore disconnect errors
+    }
+    nativePort = null;
+  }
+
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+    nativePort = port;
+
+    port.onMessage.addListener((message) => {
+      void handleNativeMessage(message);
+    });
+
+    port.onDisconnect.addListener(() => {
+      const errMsg = chrome.runtime.lastError?.message || "Native host disconnected";
+      if (nativePort === port) {
+        nativePort = null;
+      }
+      void (async () => {
+        await patchState({
+          nativeConnected: false,
+          bridgeConnected: false,
+          lastError: errMsg,
+        });
+        await updateBadge();
+        await scheduleReconnectAlarm(0.25);
+      })();
+    });
+
+    await patchState({
+      nativeConnected: true,
+      lastError: null,
+      lastConnectedAt: Date.now(),
+    });
+    await updateBadge();
+
+    // Ask native host for immediate status/pong so bridgeConnected is accurate.
+    sendToNative({ type: "ping", id: `init-${Date.now()}` });
+    return true;
+  } catch (err) {
+    nativePort = null;
+    await patchState({
+      nativeConnected: false,
+      bridgeConnected: false,
+      lastError: err?.message || String(err),
+    });
+    await updateBadge();
+    await scheduleReconnectAlarm(0.5);
+    return false;
+  }
+}
+
+async function handleNativeMessage(message) {
+  if (!message || typeof message !== "object") return;
+
+  if (message.type === "pong" || message.type === "bridge_status") {
+    await patchState({
+      nativeConnected: true,
+      bridgeConnected: Boolean(message.bridge_connected),
+      socketPath: message.socket_path || null,
+      lastError: message.error || null,
+      lastPong: {
+        id: message.id || null,
+        ts: Date.now(),
+        bridgeConnected: Boolean(message.bridge_connected),
+        socketPath: message.socket_path || null,
+      },
+    });
+    await updateBadge();
+    return;
+  }
+
+  if (message.type === "command") {
+    await handleDownstreamCommand(message);
+  }
+}
+
+async function sendTabMessageSafe(tabId, payload) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, payload);
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+async function findGeminiTabs() {
+  const tabs = await chrome.tabs.query({ url: GEMINI_URL_PATTERNS });
+  return tabs.filter((t) => typeof t.id === "number");
+}
+
+async function resolveTargetTab(sessionId, preferStreaming = false) {
+  const state = await readState();
+  const openTabs = await findGeminiTabs();
+  const openById = new Map(openTabs.map((t) => [t.id, t]));
+
+  // Prune stale tab records from session storage
+  const cleanedTabs = {};
+  for (const [idStr, info] of Object.entries(state.tabs)) {
+    const id = Number(idStr);
+    if (openById.has(id)) {
+      cleanedTabs[idStr] = info;
+    }
+  }
+  if (Object.keys(cleanedTabs).length !== Object.keys(state.tabs).length) {
+    await patchState({ tabs: cleanedTabs });
+  }
+
+  const entries = Object.values(cleanedTabs);
+
+  // 1. Exact session_id match
+  if (sessionId) {
+    const match = entries.find((t) => t.sessionId === sessionId);
+    if (match && openById.has(match.tabId)) {
+      return { tab: openById.get(match.tabId), info: match };
+    }
+    // Also check live tab URL in case storage wasn't updated yet
+    for (const tab of openTabs) {
+      if (tab.url && tab.url.includes(`/app/${sessionId}`)) {
+        return { tab, info: cleanedTabs[String(tab.id)] || null };
+      }
+    }
+  }
+
+  // 2. Prefer streaming tab (useful for interrupt without explicit session_id)
+  if (preferStreaming) {
+    const streamingEntry = entries.find((t) => t.streaming && openById.has(t.tabId));
+    if (streamingEntry) {
+      return { tab: openById.get(streamingEntry.tabId), info: streamingEntry };
+    }
+  }
+
+  // 3. Active chat tab, then most recently updated chat tab
+  const chatTabs = openTabs.filter((t) => t.url && !/\/usage(?:\/|$|\?)/.test(t.url));
+  const activeChat = chatTabs.find((t) => t.active);
+  if (activeChat) {
+    return { tab: activeChat, info: cleanedTabs[String(activeChat.id)] || null };
+  }
+
+  const sortedEntries = entries
+    .filter((t) => t.pageType === "chat" && openById.has(t.tabId))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  if (sortedEntries.length > 0) {
+    const best = sortedEntries[0];
+    return { tab: openById.get(best.tabId), info: best };
+  }
+
+  if (chatTabs.length > 0) {
+    return { tab: chatTabs[0], info: cleanedTabs[String(chatTabs[0].id)] || null };
+  }
+  if (openTabs.length > 0) {
+    return { tab: openTabs[0], info: cleanedTabs[String(openTabs[0].id)] || null };
+  }
+  return null;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      clearTimeout(timer);
+      resolve(ok);
+    };
+
+    const onUpdated = (updatedId, changeInfo) => {
+      if (updatedId === tabId && changeInfo.status === "complete") {
+        finish(true);
+      }
+    };
+    const onRemoved = (removedId) => {
+      if (removedId === tabId) {
+        finish(false);
+      }
+    };
+
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+
+    // Check immediately in case the tab is already complete
+    void (async () => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab?.status === "complete") {
+          finish(true);
+        }
+      } catch {
+        finish(false);
+      }
+    })();
+  });
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function focusTab(tab) {
+  await chrome.tabs.update(tab.id, { active: true });
+  if (typeof tab.windowId === "number") {
+    try {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    } catch (err) {
+      console.warn("[agent-hud-gemini] windows.update failed:", err);
+    }
+  }
+}
+
+async function getPreferredAccountPrefix() {
+  const state = await readState();
+  const entries = Object.values(state.tabs).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  for (const entry of entries) {
+    if (entry.accountPrefix) return entry.accountPrefix;
+  }
+  const openTabs = await findGeminiTabs();
+  for (const tab of openTabs) {
+    const match = tab.url?.match(/^https:\/\/gemini\.google\.com(\/u\/\d+)/);
+    if (match) return match[1];
+  }
+  return "";
+}
+
+async function syncQuotaFromWeb() {
+  const openTabs = await findGeminiTabs();
+  let usageTab = openTabs.find((t) =>
+    /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/usage\/?(?:\?.*)?$/.test(t.url || ""),
+  );
+  let createdTempTab = false;
+
+  if (!usageTab) {
+    const prefix = await getPreferredAccountPrefix();
+    const usageUrl = `https://gemini.google.com${prefix}/usage`;
+    usageTab = await chrome.tabs.create({ url: usageUrl, active: false });
+    createdTempTab = true;
+    const loaded = await waitForTabComplete(usageTab.id, 15000);
+    if (!loaded) {
+      try {
+        await chrome.tabs.remove(usageTab.id);
+      } catch {
+        // ignore
+      }
+      return { ok: false, error: "Timed out loading Gemini usage page" };
+    }
+  }
+
+  let result = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    result = await sendTabMessageSafe(usageTab.id, { type: "cmd:read_usage" });
+    if (result?.ok && result.quota) {
+      break;
+    }
+    if (result?.signedOut) {
+      break;
+    }
+    await delay(750);
+  }
+
+  if (createdTempTab) {
+    try {
+      await chrome.tabs.remove(usageTab.id);
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!result || !result.ok) {
+    return {
+      ok: false,
+      error: result?.error || "Could not read Gemini usage page",
+    };
+  }
+
+  const quotaPayload = {
+    ...result.quota,
+    observed_at: new Date().toISOString(),
+  };
+
+  await patchState({ lastQuota: quotaPayload });
+  await ensureNativeConnected();
+  sendToNative({
+    type: "quota",
+    provider: "gemini",
+    quota: quotaPayload,
+  });
+
+  return { ok: true, quota: quotaPayload };
+}
+
+async function handleDownstreamCommand(cmd) {
+  const cmdId = cmd.id || `cmd-${Date.now()}`;
+  const action = cmd.action;
+  const sessionId = cmd.session_id || null;
+
+  const reply = (ok, extra = {}) => {
+    const payload = {
+      type: "command_result",
+      id: cmdId,
+      ok: Boolean(ok),
+      ...(extra.session_id ? { session_id: extra.session_id } : {}),
+      ...(extra.error ? { error: extra.error } : {}),
+      ...(extra.quota ? { quota: extra.quota } : {}),
+    };
+    sendToNative(payload);
+    return payload;
+  };
+
+  try {
+    if (action === "focus") {
+      const target = await resolveTargetTab(sessionId, false);
+      if (!target) {
+        return reply(false, { error: "No open Gemini tab found" });
+      }
+      await focusTab(target.tab);
+      return reply(true, { session_id: target.info?.sessionId || sessionId || undefined });
+    }
+
+    if (action === "sync_quota") {
+      const res = await syncQuotaFromWeb();
+      if (!res.ok) {
+        return reply(false, { error: res.error });
+      }
+      return reply(true, { quota: res.quota });
+    }
+
+    if (action === "interrupt") {
+      const target = await resolveTargetTab(sessionId, true);
+      if (!target) {
+        return reply(false, { error: "No open Gemini tab found" });
+      }
+      const res = await sendTabMessageSafe(target.tab.id, { type: "cmd:interrupt" });
+      if (!res?.ok) {
+        return reply(false, {
+          session_id: target.info?.sessionId || sessionId || undefined,
+          error: res?.error || "Failed to interrupt Gemini response",
+        });
+      }
+      return reply(true, { session_id: res.session_id || target.info?.sessionId || undefined });
+    }
+
+    if (action === "start_session") {
+      const prefix = await getPreferredAccountPrefix();
+      const appUrl = `https://gemini.google.com${prefix}/app`;
+      const tab = await chrome.tabs.create({ url: appUrl, active: true });
+      const loaded = await waitForTabComplete(tab.id, 15000);
+      if (!loaded) {
+        return reply(false, { error: "Timed out opening new Gemini chat tab" });
+      }
+      await delay(800);
+
+      if (typeof cmd.text === "string" && cmd.text.trim().length > 0) {
+        const res = await sendTabMessageSafe(tab.id, {
+          type: "cmd:send_message",
+          text: cmd.text,
+          title: cmd.title || null,
+        });
+        if (!res?.ok) {
+          return reply(false, { error: res?.error || "Failed to send initial message" });
+        }
+        return reply(true, { session_id: res.session_id || `tab-${tab.id}` });
+      }
+
+      const stateRes = await sendTabMessageSafe(tab.id, { type: "cmd:get_state" });
+      return reply(true, { session_id: stateRes?.sessionId || `tab-${tab.id}` });
+    }
+
+    if (action === "send_message") {
+      const text = typeof cmd.text === "string" ? cmd.text : "";
+      if (!text.trim()) {
+        return reply(false, { error: "Missing message text" });
+      }
+      let target = await resolveTargetTab(sessionId, false);
+      if (!target) {
+        // Open a fresh Gemini tab if none exist
+        const prefix = await getPreferredAccountPrefix();
+        const tab = await chrome.tabs.create({
+          url: `https://gemini.google.com${prefix}/app`,
+          active: true,
+        });
+        const loaded = await waitForTabComplete(tab.id, 15000);
+        if (!loaded) {
+          return reply(false, { error: "Timed out opening Gemini tab" });
+        }
+        await delay(800);
+        target = { tab, info: null };
+      }
+
+      const res = await sendTabMessageSafe(target.tab.id, {
+        type: "cmd:send_message",
+        text,
+        title: cmd.title || null,
+      });
+      if (!res?.ok) {
+        return reply(false, {
+          session_id: target.info?.sessionId || sessionId || undefined,
+          error: res?.error || "Failed to send message to Gemini",
+        });
+      }
+      return reply(true, {
+        session_id: res.session_id || target.info?.sessionId || sessionId || undefined,
+      });
+    }
+
+    return reply(false, { error: `Unsupported command action: ${String(action)}` });
+  } catch (err) {
+    return reply(false, { error: err?.message || String(err) });
+  }
+}
+
+async function upsertTabState(tabId, info) {
+  const state = await readState();
+  const nextTabs = {
+    ...state.tabs,
+    [String(tabId)]: {
+      tabId,
+      sessionId: info.sessionId || null,
+      title: info.title || "Gemini",
+      url: info.url || "",
+      pageType: info.pageType || "chat",
+      streaming: Boolean(info.streaming),
+      accountPrefix: info.accountPrefix || "",
+      updatedAt: Date.now(),
+    },
+  };
+  await patchState({ tabs: nextTabs });
+  await updateBadge();
+}
+
+async function removeTabState(tabId, emitEnded = true) {
+  const state = await readState();
+  const key = String(tabId);
+  const existing = state.tabs[key];
+  if (!existing) return;
+
+  const nextTabs = { ...state.tabs };
+  delete nextTabs[key];
+  await patchState({ tabs: nextTabs });
+  await updateBadge();
+
+  if (emitEnded && existing.sessionId && existing.pageType === "chat") {
+    await ensureNativeConnected();
+    sendToNative({
+      type: "event",
+      event: {
+        type: "session.ended",
+        session_id: existing.sessionId,
+        title: existing.title || "Gemini",
+        reason: "tab_closed",
+      },
+    });
+  }
+}
+
+async function refreshAllGeminiTabs() {
+  const openTabs = await findGeminiTabs();
+  const openIds = new Set(openTabs.map((t) => t.id));
+  const state = await readState();
+  const nextTabs = {};
+
+  for (const [key, val] of Object.entries(state.tabs)) {
+    if (openIds.has(Number(key))) {
+      nextTabs[key] = val;
+    }
+  }
+
+  for (const tab of openTabs) {
+    const res = await sendTabMessageSafe(tab.id, { type: "cmd:get_state" });
+    if (res?.ok) {
+      nextTabs[String(tab.id)] = {
+        tabId: tab.id,
+        sessionId: res.sessionId || null,
+        title: res.title || tab.title || "Gemini",
+        url: res.url || tab.url || "",
+        pageType: res.pageType || "chat",
+        streaming: Boolean(res.streaming),
+        accountPrefix: res.accountPrefix || "",
+        updatedAt: Date.now(),
+      };
+    }
+  }
+
+  await patchState({ tabs: nextTabs });
+  await updateBadge();
+}
+
+// --- Chrome Event Listeners ---
+
+chrome.runtime.onInstalled.addListener(() => {
+  void (async () => {
+    await scheduleReconnectAlarm(0.1);
+    await ensureNativeConnected();
+    await refreshAllGeminiTabs();
+  })();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void (async () => {
+    await scheduleReconnectAlarm(0.1);
+    await ensureNativeConnected();
+    await refreshAllGeminiTabs();
+  })();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== RECONNECT_ALARM) return;
+  void (async () => {
+    await ensureNativeConnected();
+    await refreshAllGeminiTabs();
+  })();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void removeTabState(tabId, true);
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    if (!message || typeof message !== "object") {
+      sendResponse({ ok: false, error: "Invalid message" });
+      return;
+    }
+
+    const tabId = sender.tab?.id;
+
+    switch (message.type) {
+      case "gemini:state": {
+        if (typeof tabId === "number") {
+          await upsertTabState(tabId, message.state || {});
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      case "gemini:event": {
+        if (typeof tabId === "number" && message.state) {
+          await upsertTabState(tabId, message.state);
+        }
+        await ensureNativeConnected();
+        const sent = sendToNative({
+          type: "event",
+          event: message.event,
+        });
+        sendResponse({ ok: sent });
+        return;
+      }
+
+      case "gemini:quota": {
+        const quotaPayload = {
+          ...(message.quota || {}),
+          observed_at: new Date().toISOString(),
+        };
+        await patchState({ lastQuota: quotaPayload });
+        await ensureNativeConnected();
+        const sent = sendToNative({
+          type: "quota",
+          provider: "gemini",
+          quota: quotaPayload,
+        });
+        sendResponse({ ok: sent });
+        return;
+      }
+
+      case "gemini:tab_unloading": {
+        if (typeof tabId === "number") {
+          await removeTabState(tabId, true);
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      case "popup:get_status": {
+        await ensureNativeConnected();
+        await refreshAllGeminiTabs();
+        const state = await readState();
+        sendResponse({ ok: true, state });
+        return;
+      }
+
+      case "popup:reconnect": {
+        const ok = await ensureNativeConnected(true);
+        await delay(250);
+        const state = await readState();
+        sendResponse({ ok, state });
+        return;
+      }
+
+      case "popup:ping": {
+        const connected = await ensureNativeConnected();
+        if (!connected) {
+          const state = await readState();
+          sendResponse({ ok: false, error: state.lastError || "Native host unavailable", state });
+          return;
+        }
+        const pingId = `ping-${Date.now()}`;
+        sendToNative({ type: "ping", id: pingId });
+        // Wait up to 1.5s for pong to update chrome.storage.session
+        for (let i = 0; i < 15; i++) {
+          await delay(100);
+          const state = await readState();
+          if (state.lastPong?.id === pingId) {
+            sendResponse({ ok: true, pong: state.lastPong, state });
+            return;
+          }
+        }
+        const state = await readState();
+        sendResponse({ ok: false, error: "Ping timed out", state });
+        return;
+      }
+
+      case "popup:sync_quota": {
+        const res = await syncQuotaFromWeb();
+        const state = await readState();
+        sendResponse({ ...res, state });
+        return;
+      }
+
+      case "popup:focus_tab": {
+        const targetTabId = message.tabId;
+        if (typeof targetTabId === "number") {
+          try {
+            const tab = await chrome.tabs.get(targetTabId);
+            await focusTab(tab);
+            sendResponse({ ok: true });
+            return;
+          } catch (err) {
+            sendResponse({ ok: false, error: err?.message || String(err) });
+            return;
+          }
+        }
+        const target = await resolveTargetTab(message.sessionId || null, false);
+        if (!target) {
+          sendResponse({ ok: false, error: "No open Gemini tab found" });
+          return;
+        }
+        await focusTab(target.tab);
+        sendResponse({ ok: true });
+        return;
+      }
+
+      default:
+        sendResponse({ ok: false, error: `Unknown message type: ${String(message.type)}` });
+    }
+  })();
+
+  return true;
+});
+
+// Initialize native connection on service worker startup.
+void (async () => {
+  await scheduleReconnectAlarm(0.5);
+  await ensureNativeConnected();
+})();

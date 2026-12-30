@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent HUD for Gemini</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img class="brand-icon" src="../icons/icon-48.png" alt="Agent HUD for Gemini">
+      <div>
+        <h1>Agent HUD · Gemini</h1>
+        <p class="subtitle">custom-gemini · Native Messaging</p>
+      </div>
+    </div>
+    <span id="status-pill" class="pill pill-muted">Checking…</span>
+  </header>
+
+  <section class="card">
+    <div class="row">
+      <span class="label">Native Host</span>
+      <span id="native-status" class="value">—</span>
+    </div>
+    <div class="row">
+      <span class="label">Agent HUD Bridge</span>
+      <span id="bridge-status" class="value">—</span>
+    </div>
+    <div class="row" id="socket-row">
+      <span class="label">Socket</span>
+      <span id="socket-path" class="value mono">—</span>
+    </div>
+    <p id="error-banner" class="error-banner hidden"></p>
+  </section>
+
+  <section class="card" id="quota-card">
+    <div class="card-head">
+      <h2>Gemini Web Quota</h2>
+      <span id="quota-age" class="muted">—</span>
+    </div>
+    <div id="quota-content" class="quota-grid">
+      <div class="quota-item">
+        <span class="label">Current usage</span>
+        <span id="quota-current" class="quota-num">—</span>
+      </div>
+      <div class="quota-item">
+        <span class="label">Weekly limit</span>
+        <span id="quota-week" class="quota-num">—</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Active Gemini Tabs</h2>
+      <span id="tab-count" class="muted">0</span>
+    </div>
+    <ul id="tab-list" class="tab-list">
+      <li class="empty">No open Gemini tabs detected.</li>
+    </ul>
+  </section>
+
+  <footer class="actions">
+    <button id="btn-sync-quota" type="button" class="btn btn-primary">Sync Quota</button>
+    <button id="btn-focus-tab" type="button" class="btn">Focus Tab</button>
+    <button id="btn-ping" type="button" class="btn">Test Ping</button>
+  </footer>
+  <p id="action-feedback" class="feedback" aria-live="polite"></p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

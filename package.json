@@ -1,0 +1,14 @@
+{
+  "name": "agent-hud-gemini-chrome",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Manifest V3 Chrome extension and Native Messaging bridge connecting Google Gemini Web to Agent HUD (custom-gemini).",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "generate-icons": "node scripts/generate-icons.mjs",
+    "check": "node --check extension/background.js && node --check extension/content/gemini-adapter.js && node --check extension/popup/popup.js && node --check host/bridge.mjs && node --check scripts/ctl.mjs && node --check scripts/generate-icons.mjs"
+  }
+}
