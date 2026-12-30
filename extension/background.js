@@ -35,6 +35,7 @@ const DEFAULT_SESSION_STATE = {
   lastConnectedAt: null,
   lastPong: null,
   lastQuota: null,
+  hudResults: {},
   tabs: {},
 };
 
@@ -86,6 +87,7 @@ async function buildHelloMessage() {
       interrupt: true,
       focus: true,
       quota: true,
+      hud_call: true,
     },
   };
 }
@@ -293,6 +295,29 @@ async function handleNativeMessage(message, hostName) {
     return;
   }
 
+  if (message.type === "hud_result" && message.id) {
+    const state = await readState();
+    const nextResults = { ...(state.hudResults || {}) };
+    nextResults[message.id] = {
+      ok: Boolean(message.ok),
+      ...(message.result !== undefined ? { result: message.result } : {}),
+      ...(message.error ? { error: message.error } : {}),
+      ts: Date.now(),
+    };
+    // Keep storage bounded to recent 20 RPC results
+    const keys = Object.keys(nextResults);
+    if (keys.length > 20) {
+      keys
+        .sort((a, b) => (nextResults[a]?.ts || 0) - (nextResults[b]?.ts || 0))
+        .slice(0, keys.length - 20)
+        .forEach((k) => {
+          delete nextResults[k];
+        });
+    }
+    await patchState({ hudResults: nextResults });
+    return;
+  }
+
   if (message.type === "command") {
     await handleDownstreamCommand(message);
   }
@@ -430,6 +455,102 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function invokeHudCall(method, args = {}, timeoutMs = 15000) {
+  const connected = await ensureNativeConnected();
+  if (!connected) {
+    return { ok: false, error: "Not connected to Agent HUD native bridge" };
+  }
+
+  const id = `hud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const sent = sendToNative({
+    type: "hud_call",
+    id,
+    method,
+    arguments: args && typeof args === "object" ? args : {},
+  });
+  if (!sent) {
+    return { ok: false, error: "Failed to send hud_call to Agent HUD" };
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false;
+
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      chrome.storage.onChanged.removeListener(onChanged);
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+
+    const consumeIfReady = async (resultsObj) => {
+      if (!resultsObj || !(id in resultsObj)) return;
+      const entry = resultsObj[id];
+      const next = { ...resultsObj };
+      delete next[id];
+      await patchState({ hudResults: next });
+      finish({
+        ok: Boolean(entry.ok),
+        ...(entry.result !== undefined ? { result: entry.result } : {}),
+        ...(entry.error ? { error: entry.error } : {}),
+      });
+    };
+
+    const onChanged = (changes, areaName) => {
+      if (areaName !== "session" || !changes.hudResults) return;
+      void consumeIfReady(changes.hudResults.newValue);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: `Agent HUD call '${method}' timed out` });
+    }, timeoutMs);
+
+    chrome.storage.onChanged.addListener(onChanged);
+
+    // Check immediately in case hud_result arrived before listener attached
+    void (async () => {
+      const state = await readState();
+      await consumeIfReady(state.hudResults);
+    })();
+  });
+}
+
+function formatHudContextPrompt(listResult) {
+  const rawSessions = Array.isArray(listResult?.sessions)
+    ? listResult.sessions
+    : Array.isArray(listResult)
+      ? listResult
+      : [];
+
+  const lines = [
+    "[Agent HUD Context]",
+    "You can control local coding agents in Agent HUD by outputting a fenced `agenthud` JSON block. The user will click 'Run in Agent HUD' to approve and execute it.",
+    "",
+    "Recent Agent HUD sessions:",
+  ];
+
+  if (rawSessions.length === 0) {
+    lines.push("- (No recent sessions found; use `start_session` or `list_sessions`.)");
+  } else {
+    for (const s of rawSessions.slice(0, 12)) {
+      const id = s.id || s.sessionId || s.session_id || "unknown";
+      const title = (s.title || s.name || "Untitled").replace(/\s+/g, " ").trim().slice(0, 80);
+      const status = s.status || s.state || "idle";
+      const delivery = s.delivery?.status ? `, delivery=${s.delivery.status}` : "";
+      lines.push(`- ${id} | ${title} (${status}${delivery})`);
+    }
+  }
+
+  lines.push(
+    "",
+    "Command format (supported methods: list_sessions, send_message, start_session, get_message, list_models):",
+    "```agenthud",
+    '{"method":"send_message","arguments":{"to":"<session_id>","text":"<your instruction>"}}',
+    "```",
+  );
+  return lines.join("\n");
 }
 
 async function focusTab(tab) {
@@ -800,6 +921,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await removeTabState(tabId, true);
         }
         sendResponse({ ok: true });
+        return;
+      }
+
+      case "gemini:hud_call": {
+        const res = await invokeHudCall(message.method, message.arguments || {});
+        sendResponse(res);
+        return;
+      }
+
+      case "popup:inject_hud_context": {
+        const rpc = await invokeHudCall("list_sessions", { scope: "recent" });
+        if (!rpc.ok) {
+          sendResponse({ ok: false, error: rpc.error || "Failed to list Agent HUD sessions" });
+          return;
+        }
+        const contextText = formatHudContextPrompt(rpc.result);
+        const target = await resolveTargetTab(null, false);
+        if (!target) {
+          sendResponse({ ok: true, injected: false, text: contextText });
+          return;
+        }
+        const injectRes = await sendTabMessageSafe(target.tab.id, {
+          type: "cmd:inject_text",
+          text: contextText,
+        });
+        sendResponse({
+          ok: true,
+          injected: Boolean(injectRes?.ok),
+          text: contextText,
+          ...(injectRes?.ok ? {} : { injectError: injectRes?.error }),
+        });
         return;
       }
 

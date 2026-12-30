@@ -644,6 +644,188 @@
     if (prevUrl !== nowUrl) {
       await notifyBackground("gemini:state");
     }
+
+    // Scan assistant messages for fenced `agenthud` command blocks
+    scanAgentHudCommandBlocks();
+  }
+
+  const ALLOWED_HUD_METHODS = new Set([
+    "list_sessions",
+    "send_message",
+    "start_session",
+    "get_message",
+    "list_models",
+  ]);
+
+  function parseAgentHudBlock(preEl) {
+    const codeEl = preEl.querySelector("code") || preEl;
+    const raw = (codeEl.textContent || "").trim();
+    if (!raw || !raw.startsWith("{") || !raw.endsWith("}")) return null;
+
+    // Check explicit `agenthud` language label or class on surrounding code-block container
+    const classStr = `${preEl.className || ""} ${codeEl.className || ""}`;
+    const container = preEl.closest(".code-block, code-block") || preEl.parentElement;
+    const headerText = container
+      ?.querySelector(".code-block-decoration, .code-block-header, [data-test-id='code-block-header']")
+      ?.textContent?.trim()
+      ?.toLowerCase();
+    const isExplicitLang =
+      /\blanguage-agenthud\b|\bagenthud\b/i.test(classStr) ||
+      (headerText && /\bagenthud\b/.test(headerText));
+
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (typeof parsed.method !== "string" || !ALLOWED_HUD_METHODS.has(parsed.method)) {
+      return null;
+    }
+    if (parsed.arguments !== undefined && (typeof parsed.arguments !== "object" || parsed.arguments === null || Array.isArray(parsed.arguments))) {
+      return null;
+    }
+    // Require either explicit `agenthud` fence or valid `{ method, arguments }` object
+    if (!isExplicitLang && parsed.arguments === undefined && parsed.method !== "list_sessions" && parsed.method !== "list_models") {
+      return null;
+    }
+
+    return {
+      method: parsed.method,
+      arguments: parsed.arguments || {},
+    };
+  }
+
+  function summarizeHudCommand(cmd) {
+    const args = cmd.arguments || {};
+    if (cmd.method === "send_message") {
+      const target = args.to || args.session_id || "session";
+      return `send_message -> ${target}`;
+    }
+    if (cmd.method === "start_session") {
+      return `start_session (${args.agent || "default"})`;
+    }
+    return cmd.method;
+  }
+
+  function attachAgentHudBar(preEl, cmd) {
+    const hostContainer = preEl.closest(".code-block, code-block") || preEl;
+    if (hostContainer.dataset.agenthudBound === "1") return;
+    hostContainer.dataset.agenthudBound = "1";
+
+    const bar = document.createElement("div");
+    bar.dataset.agenthudBar = "1";
+    bar.style.cssText =
+      "margin:6px 0 10px;padding:8px 10px;border-radius:10px;border:1px solid rgba(59,130,246,0.35);" +
+      "background:rgba(15,23,42,0.06);font:12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+      "display:flex;flex-direction:column;gap:6px;";
+
+    const topRow = document.createElement("div");
+    topRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+
+    const label = document.createElement("span");
+    label.style.cssText = "font-weight:600;opacity:0.9;";
+    label.textContent = `Agent HUD · ${summarizeHudCommand(cmd)}`;
+
+    const btnGroup = document.createElement("div");
+    btnGroup.style.cssText = "display:flex;align-items:center;gap:6px;";
+
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.textContent = "Run in Agent HUD";
+    runBtn.style.cssText =
+      "cursor:pointer;border:none;border-radius:7px;padding:4px 10px;font-size:12px;font-weight:600;" +
+      "background:#2563eb;color:#ffffff;";
+
+    const sendBackBtn = document.createElement("button");
+    sendBackBtn.type = "button";
+    sendBackBtn.textContent = "Send result back to chat";
+    sendBackBtn.style.cssText =
+      "cursor:pointer;border:1px solid rgba(59,130,246,0.45);border-radius:7px;padding:4px 10px;" +
+      "font-size:12px;font-weight:500;background:transparent;color:inherit;display:none;";
+
+    const statusLine = document.createElement("div");
+    statusLine.style.cssText = "font-size:11px;opacity:0.8;display:none;";
+
+    const outputPre = document.createElement("pre");
+    outputPre.style.cssText =
+      "margin:0;padding:6px 8px;border-radius:6px;background:rgba(15,23,42,0.08);" +
+      "font:11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;" +
+      "word-break:break-word;max-height:180px;overflow:auto;display:none;";
+
+    let lastResultText = "";
+
+    runBtn.addEventListener("click", async () => {
+      runBtn.disabled = true;
+      runBtn.textContent = "Running…";
+      statusLine.style.display = "block";
+      statusLine.textContent = `Calling Agent HUD (${cmd.method})…`;
+      outputPre.style.display = "none";
+      sendBackBtn.style.display = "none";
+
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: "gemini:hud_call",
+          method: cmd.method,
+          arguments: cmd.arguments,
+        });
+        const formatted = JSON.stringify(res?.ok ? res.result : { ok: false, error: res?.error || "Unknown error" }, null, 2);
+        lastResultText = formatted.length > 3000 ? `${formatted.slice(0, 3000)}\n…(truncated)` : formatted;
+
+        statusLine.textContent = res?.ok
+          ? `Agent HUD (${cmd.method}) succeeded.`
+          : `Agent HUD (${cmd.method}) failed: ${res?.error || "Unknown error"}`;
+        outputPre.textContent = lastResultText;
+        outputPre.style.display = "block";
+        sendBackBtn.style.display = "inline-block";
+      } catch (err) {
+        lastResultText = JSON.stringify({ ok: false, error: err?.message || String(err) }, null, 2);
+        statusLine.textContent = `Error: ${err?.message || String(err)}`;
+        outputPre.textContent = lastResultText;
+        outputPre.style.display = "block";
+      } finally {
+        runBtn.disabled = false;
+        runBtn.textContent = "Run again";
+      }
+    });
+
+    sendBackBtn.addEventListener("click", async () => {
+      if (!lastResultText) return;
+      sendBackBtn.disabled = true;
+      const replyText = `[Agent HUD Result: ${cmd.method}]\n\`\`\`json\n${lastResultText}\n\`\`\``;
+      const res = await executeSendMessage(replyText);
+      statusLine.textContent = res?.ok
+        ? "Sent Agent HUD result back to Gemini chat."
+        : `Could not send result: ${res?.error || "Failed"}`;
+      sendBackBtn.disabled = false;
+    });
+
+    btnGroup.appendChild(runBtn);
+    btnGroup.appendChild(sendBackBtn);
+    topRow.appendChild(label);
+    topRow.appendChild(btnGroup);
+    bar.appendChild(topRow);
+    bar.appendChild(statusLine);
+    bar.appendChild(outputPre);
+
+    hostContainer.insertAdjacentElement("afterend", bar);
+  }
+
+  function scanAgentHudCommandBlocks() {
+    if (getPageType() !== "chat") return;
+    const modelTurns = queryAllFirstMatching(SELECTORS.modelTurns);
+    for (const turn of modelTurns) {
+      const pres = turn.querySelectorAll("pre");
+      for (const pre of pres) {
+        const container = pre.closest(".code-block, code-block") || pre;
+        if (container.dataset.agenthudBound === "1") continue;
+        const cmd = parseAgentHudBlock(pre);
+        if (cmd) {
+          attachAgentHudBar(pre, cmd);
+        }
+      }
+    }
   }
 
   function scheduleEvaluation() {
@@ -657,17 +839,14 @@
 
   // --- Command Execution ---
 
-  function waitFrame() {
-    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-  }
-
   function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   async function fillComposer(composer, text) {
     composer.focus();
-    await waitFrame();
+    // Avoid requestAnimationFrame here: Chrome pauses rAF in background tabs!
+    await delay(30);
 
     if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
       const proto =
@@ -680,6 +859,7 @@
       } else {
         composer.value = text;
       }
+      composer.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: text }));
       composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
       composer.dispatchEvent(new Event("change", { bubbles: true }));
       return;
@@ -702,7 +882,7 @@
     }
 
     if (!inserted || !composer.textContent?.includes(text.slice(0, 20))) {
-      // Safe DOM fallback for Quill: replace children with <p> elements
+      // Safe DOM fallback for Quill: replace children with <p> elements using DOM nodes
       composer.replaceChildren();
       const lines = text.split("\n");
       for (const line of lines) {
@@ -718,6 +898,14 @@
 
     composer.classList.remove("ql-blank");
     composer.dispatchEvent(
+      new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        data: text,
+      }),
+    );
+    composer.dispatchEvent(
       new InputEvent("input", {
         bubbles: true,
         cancelable: true,
@@ -726,6 +914,19 @@
       }),
     );
     composer.dispatchEvent(new Event("change", { bubbles: true }));
+    composer.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true }));
+  }
+
+  async function executeInjectText(text) {
+    if (getPageType() !== "chat") {
+      return { ok: false, error: "Current Gemini tab is not a chat page" };
+    }
+    const composer = queryFirst(SELECTORS.composer, true) || queryFirst(SELECTORS.composer, false);
+    if (!composer) {
+      return { ok: false, error: "Gemini composer (rich-textarea / ql-editor) not found" };
+    }
+    await fillComposer(composer, text);
+    return { ok: true, session_id: state.sessionId || extractConversationId() || null };
   }
 
   async function executeSendMessage(text) {
@@ -733,12 +934,12 @@
       return { ok: false, error: "Current Gemini tab is not a chat page" };
     }
 
-    // Wait briefly for composer to mount (e.g. freshly opened tab)
+    // Wait briefly for composer to mount (works even in background tabs without rAF)
     let composer = null;
-    for (let i = 0; i < 15; i++) {
-      composer = queryFirst(SELECTORS.composer, true);
+    for (let i = 0; i < 12; i++) {
+      composer = queryFirst(SELECTORS.composer, true) || queryFirst(SELECTORS.composer, false);
       if (composer) break;
-      await delay(200);
+      await delay(150);
     }
     if (!composer) {
       return { ok: false, error: "Gemini composer (rich-textarea / ql-editor) not found" };
@@ -746,19 +947,20 @@
 
     await fillComposer(composer, text);
 
-    // Wait for Angular to enable the send button
+    // Wait briefly (100-500ms) for Gemini's Angular send button to appear/enable
+    await delay(120);
     let sendBtn = null;
-    for (let i = 0; i < 15; i++) {
-      await waitFrame();
+    for (let i = 0; i < 6; i++) {
       sendBtn = findSendButton();
       if (sendBtn) break;
-      await delay(100);
+      await delay(80);
     }
 
     if (sendBtn) {
       sendBtn.click();
     } else {
-      // Fallback: submit via Enter keydown on composer
+      // Fallback: submit via real Enter KeyboardEvent on .ql-editor
+      composer.focus();
       composer.dispatchEvent(
         new KeyboardEvent("keydown", {
           key: "Enter",
@@ -769,22 +971,22 @@
           cancelable: true,
         }),
       );
+      composer.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+        }),
+      );
     }
 
-    // Wait briefly for URL to update to /app/<id> on new conversations
-    for (let i = 0; i < 10; i++) {
-      await delay(200);
-      const id = extractConversationId();
-      if (id) {
-        state.sessionId = id;
-        break;
-      }
-    }
-
+    // Return immediately after submitting (do not block waiting for streaming/URL redirect)
     scheduleEvaluation();
     return {
       ok: true,
-      session_id: state.sessionId || extractConversationId() || null,
+      session_id: extractConversationId() || state.sessionId || null,
     };
   }
 
@@ -839,6 +1041,9 @@
           return;
         case "cmd:send_message":
           sendResponse(await executeSendMessage(message.text || ""));
+          return;
+        case "cmd:inject_text":
+          sendResponse(await executeInjectText(message.text || ""));
           return;
         case "cmd:interrupt":
           sendResponse(await executeInterrupt());

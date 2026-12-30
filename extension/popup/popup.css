@@ -267,6 +267,10 @@ h2 {
   background: var(--accent-hover);
 }
 
+.btn-full {
+  grid-column: 1 / -1;
+}
+
 .btn-small {
   padding: 3px 7px;
   font-size: 11px;

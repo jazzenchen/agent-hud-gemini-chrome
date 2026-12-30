@@ -14,6 +14,7 @@ const els = {
   quotaWeek: document.getElementById("quota-week"),
   tabCount: document.getElementById("tab-count"),
   tabList: document.getElementById("tab-list"),
+  btnInjectContext: document.getElementById("btn-inject-context"),
   btnSyncQuota: document.getElementById("btn-sync-quota"),
   btnFocusTab: document.getElementById("btn-focus-tab"),
   btnPing: document.getElementById("btn-ping"),
@@ -149,6 +150,32 @@ async function refreshStatus() {
     setFeedback(err?.message || String(err));
   }
 }
+
+els.btnInjectContext.addEventListener("click", async () => {
+  els.btnInjectContext.disabled = true;
+  setFeedback("Fetching Agent HUD sessions…");
+  try {
+    const res = await chrome.runtime.sendMessage({ type: "popup:inject_hud_context" });
+    if (!res?.ok) {
+      setFeedback(res?.error || "Could not fetch Agent HUD sessions.");
+      return;
+    }
+    if (res.injected) {
+      setFeedback("Injected Agent HUD context into Gemini composer.");
+    } else if (res.text) {
+      try {
+        await navigator.clipboard.writeText(res.text);
+        setFeedback("Copied Agent HUD context to clipboard (no Gemini chat tab open).");
+      } catch {
+        setFeedback(res.injectError || "Fetched context, but no Gemini chat tab was ready.");
+      }
+    }
+  } catch (err) {
+    setFeedback(err?.message || String(err));
+  } finally {
+    els.btnInjectContext.disabled = false;
+  }
+});
 
 els.btnSyncQuota.addEventListener("click", async () => {
   els.btnSyncQuota.disabled = true;

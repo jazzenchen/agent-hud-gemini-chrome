@@ -59,6 +59,7 @@ const HELLO_FRAME = {
     interrupt: true,
     focus: true,
     quota: true,
+    hud_call: true,
   },
 };
 
@@ -281,7 +282,7 @@ function connectToHud() {
 
 function handleHudMessage(msg) {
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "command") {
+  if (msg.type === "command" || msg.type === "hud_result" || msg.type === "hello_ack") {
     writeNativeMessage(msg);
   }
 }
@@ -318,6 +319,18 @@ function handleExtensionMessage(msg) {
       provider: msg.provider || "gemini",
       quota: msg.quota,
     });
+    return;
+  }
+
+  if (msg.type === "hud_call") {
+    if (!sendToHud(msg)) {
+      writeNativeMessage({
+        type: "hud_result",
+        id: msg.id || null,
+        ok: false,
+        error: "Agent HUD bridge socket is not connected",
+      });
+    }
     return;
   }
 
