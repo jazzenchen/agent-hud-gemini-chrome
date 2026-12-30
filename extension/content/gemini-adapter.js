@@ -784,20 +784,59 @@
         return null;
       }
     }
-    if (/^(?:https?:|data:)/i.test(rawUrl)) {
+    if (/^https?:/i.test(rawUrl)) {
+      // Try authenticated in-page fetch -> data URL first so chrome.downloads never hits 403/auth issues
+      try {
+        const res = await fetch(rawUrl, { credentials: "include" });
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob.size > 0 && blob.size <= MAX_BLOB_MEDIA_BYTES) {
+            const dataUrl = await readBlobAsDataUrl(blob);
+            if (dataUrl) {
+              return { url: dataUrl, mime: blob.type || "" };
+            }
+          }
+        }
+      } catch {
+        // CORS or network restriction — fall back to raw URL for chrome.downloads
+      }
+      return { url: rawUrl, mime: "" };
+    }
+    if (/^data:/i.test(rawUrl)) {
       return { url: rawUrl, mime: "" };
     }
     return null;
   }
 
+  function querySelectorAllDeep(root, selector) {
+    const out = [];
+    if (!root) return out;
+    const visit = (node) => {
+      if (typeof node.querySelectorAll === "function") {
+        for (const el of node.querySelectorAll(selector)) {
+          out.push(el);
+        }
+        for (const child of node.querySelectorAll("*")) {
+          if (child.shadowRoot) {
+            visit(child.shadowRoot);
+          }
+        }
+      }
+    };
+    visit(root);
+    return out;
+  }
+
   async function collectGeneratedMedia(turnEl, deduplicateAcrossTurns = false) {
     if (!turnEl) return [];
+    const scopeRoot =
+      turnEl.closest(".conversation-container, model-response, response-container") || turnEl;
     const seen = new Set();
     const candidates = [];
 
-    // 1. Generated images (>= 128px, excluding avatars/icons/Agent HUD bars)
-    for (const img of turnEl.querySelectorAll("img")) {
-      if (img.closest('[data-agenthud-bar="1"], bard-avatar, .avatar, .user-avatar')) continue;
+    // 1. Generated images (>= 128px or inside generated-image/single-image, including shadow roots)
+    for (const img of querySelectorAllDeep(scopeRoot, "img")) {
+      if (img.closest('[data-agenthud-bar="1"], bard-avatar, .avatar, .user-avatar, user-query')) continue;
       const alt = (img.getAttribute("alt") || "").toLowerCase();
       if (/\b(?:avatar|profile|icon|logo)\b/.test(alt)) continue;
       const src = img.currentSrc || img.src || "";
@@ -820,8 +859,8 @@
     }
 
     // 2. Generated videos
-    for (const video of turnEl.querySelectorAll("video")) {
-      if (video.closest('[data-agenthud-bar="1"]')) continue;
+    for (const video of querySelectorAllDeep(scopeRoot, "video")) {
+      if (video.closest('[data-agenthud-bar="1"], user-query')) continue;
       const src =
         video.currentSrc ||
         video.src ||
@@ -838,8 +877,8 @@
     }
 
     // 3. Explicit <a download> file links
-    for (const a of turnEl.querySelectorAll("a[download]")) {
-      if (a.closest('[data-agenthud-bar="1"]')) continue;
+    for (const a of querySelectorAllDeep(scopeRoot, "a[download]")) {
+      if (a.closest('[data-agenthud-bar="1"], user-query')) continue;
       const href = a.href || "";
       if (!href || seen.has(href)) continue;
       seen.add(href);
